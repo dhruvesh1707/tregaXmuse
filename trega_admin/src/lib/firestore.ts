@@ -523,16 +523,20 @@ export function useOrders(
   search: string,
   expressOnly = false,
 ): Paged<Order> {
-  // The 'reports' tab lists orders with an open delivery report. It
-  // replaces the status filter (never combines with it), so the query
-  // stays single-field and needs no composite index.
+  // The 'reports' tab lists orders with an open delivery report, and
+  // the 'payment_pending' tab lists orders inside the 24 hour payment
+  // window (created at acceptance, not paid yet). Both replace the
+  // status filter (never combine with it), so the query stays
+  // single-field and needs no composite index.
   const constraints: QueryConstraint[] =
     status === 'reports'
       ? [where('disputeStatus', '==', 'open')]
-      : status === 'all'
-        ? []
-        : [where('status', '==', status)];
-  if (expressOnly && status !== 'reports') constraints.push(where('deliveryType', '==', 'express'));
+      : status === 'payment_pending'
+        ? [where('paymentStatus', '==', 'PENDING')]
+        : status === 'all'
+          ? []
+          : [where('status', '==', status)];
+  if (expressOnly && status !== 'reports' && status !== 'payment_pending') constraints.push(where('deliveryType', '==', 'express'));
   return usePagedQuery<Order>(
     'orders',
     constraints,

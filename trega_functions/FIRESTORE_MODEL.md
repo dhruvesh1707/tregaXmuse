@@ -269,22 +269,27 @@ the Shiprocket panel.
 | Field | Type | Notes |
 |---|---|---|
 | listingId | string | |
-| listingTitle | string | purchase-time snapshot of the listing title, written by `createCashfreeOrder`; the order card falls back to it when the listing was deleted |
+| listingTitle | string | snapshot of the listing title, written at acceptance by `acceptBid`; the order card falls back to it when the listing was deleted |
 | listingPhotoUrl | string? | purchase-time snapshot of the listing's first photo, same fallback; absent when the listing had no photo |
 | bidId | string? | set when the order came from an accepted bid |
 | buyerId / sellerId | string | |
 | amount | number | INR, always set server-side |
-| buyerTotal | number | INR, what the buyer pays (item price + buyer fee + GST + delivery buyer-share); the Cashfree `order_amount` |
-| fees | map | full breakdown, all INR, computed server-side by `quoteFees`: `promoActive`, `sellerPct`, `buyerPct`, `gstPct`, `sellerCommission`, `sellerCommissionGst`, `buyerFee`, `buyerFeeGst`, `deliveryFlat`, `deliveryBuyerShare`, `deliverySellerShare`, `tds` (1% of gross), `sellerPayout` (what the seller receives), `buyerTotal` |
+| buyerTotal | number? | INR, what the buyer pays (item price + buyer fee + GST + delivery buyer-share); the Cashfree `order_amount`. Absent until checkout fills it in on the order created at acceptance |
+| fees | map? | absent until checkout. Full breakdown, all INR, computed server-side by `quoteFees`: `promoActive`, `sellerPct`, `buyerPct`, `gstPct`, `sellerCommission`, `sellerCommissionGst`, `buyerFee`, `buyerFeeGst`, `deliveryFlat`, `deliveryBuyerShare`, `deliverySellerShare`, `tds` (1% of gross), `sellerPayout` (what the seller receives), `buyerTotal` |
 | currency | string | `INR` |
-| paymentStatus | string | `PENDING` \| `SUCCESS` \| `FAILED` \| `USER_DROPPED` |
+| paymentStatus | string | `PENDING` \| `SUCCESS` \| `FAILED` \| `USER_DROPPED` \| `CANCELLED`. `PENDING` from acceptance through the 24 hour payment window; `CANCELLED` when the window ends unpaid or the seller cancels the acceptance. A late payment on a cancelled order flips it to `SUCCESS` with `latePaymentAfterCancel: true` for manual refund, with no sale side effects |
 | status | string | `placed` → `pickup_scheduled` → `picked_up` → `in_transit` → `out_for_delivery` → `delivered`, plus `cancelled`, `returned` |
 | deliveredAt | timestamp? | first delivery only, stamped by the Shiprocket webhook or the admin manual update, whichever delivers first; starts the 72-hour support window and the settlement clock, never rewritten |
 | cfOrderId | number? | Cashfree order id |
 | cfOrderRef | string? | our `trega_<orderId>` reference |
 | paymentSessionId | string? | for the Cashfree SDK |
 | deliveryAddress | map? | buyer delivery address from checkout: `name`, `phone`, `line1`, `line2?`, `city`, `state`, `pincode` (required when the order came from an accepted bid) |
-| deliveryType | string | `standard` \| `express`, set server-side; `express` only when same-city express eligibility validates |
+| deliveryType | string? | `standard` \| `express`, set server-side at checkout; `express` only when same-city express eligibility validates. Absent until checkout |
+| acceptedAt | timestamp? | when the seller accepted the offer, stamped by `acceptBid` on the order it creates |
+| paymentDeadline | timestamp? | end of the 24 hour payment window (acceptance + 24h). Checkout after this is refused; the hourly sweep cancels the order |
+| cancelledAt | timestamp? | when an unpaid order was cancelled (payment timeout or seller cancel) |
+| cancelReason | string? | `payment_timeout` \| `seller_cancelled` |
+| latePaymentAfterCancel | boolean? | true when money arrived after the order was cancelled; manual refund, no shipment, listing not marked sold |
 | trackingNote | string? | latest fulfillment note |
 | srOrderId / srShipmentId | number? | Shiprocket order / shipment ids, written when the shipment is created (see Shiprocket below) |
 | awbCode | string? | courier AWB, written on AWB assignment (this debits the Shiprocket wallet) |
@@ -474,17 +479,26 @@ Offer / checkout flow (`trega_functions/src/marketplace.ts`, `payments.ts`):
 - `acceptBid({bidId})`, seller only; the listing must be `live` and have no
   `acceptedBidId` yet (accepting is exclusive). Marks the bid `accepted`,
   sets `listings/{id}.acceptedBidId` (reserves the listing for the winner
-  until they pay), rejects the other open bids. The winner's listing page
-  then shows the single "Buy Now at ₹X" button → checkout. The winner has
-  24 hours to pay: the hourly `expireAcceptances` schedule flips unpaid
-  accepted bids to `expired` and clears the reservation (skipping bids
-  with a SUCCESS order, or a payment in flight in the last 30 minutes).
+  until they pay), rejects the other open bids, and creates the order doc
+  in the same transaction: `status: placed`, `paymentStatus: PENDING`,
+  `acceptedAt`, `paymentDeadline` (acceptance + 24h), no fees or address
+  yet. The admin panel shows it under Payment pending during the window.
+  The winner's listing page then shows the single "Buy Now at ₹X" button
+  → checkout, which reuses that order doc. The winner has 24 hours to
+  pay: the hourly `expireAcceptances` schedule flips unpaid accepted
+  bids to `expired`, clears the reservation so the listing is open for
+  offers again, and cancels the unpaid order (`status: cancelled`,
+  `paymentStatus: CANCELLED`, `cancelReason: payment_timeout`), skipping
+  bids with a SUCCESS order or a payment in flight in the last 30
+  minutes. The same run sweeps orphan unpaid `placed` orders older than
+  24 hours whose bid is missing or no longer `accepted`.
 - `rejectBid({bidId})`, seller only; bid must be `open`. Marks it
   `rejected`; the buyer is notified and may send a new offer.
 - `cancelAcceptance({bidId})`, seller only; bid must be `accepted` and the
   listing still `live`. Marks the bid `rejected`, clears
-  `listings/{id}.acceptedBidId`, notifies the buyer; the listing is open for
-  offers again (used when the winner never pays).
+  `listings/{id}.acceptedBidId`, cancels the unpaid order behind the
+  acceptance (`cancelReason: seller_cancelled`), notifies the buyer; the
+  listing is open for offers again (used when the winner never pays).
 - `deleteOwnListing({listingId})`, seller only; the caller must own the
   listing, it must not be `sold`, and it must have no `acceptedBidId` (an
   accepted offer reserves the listing for the winner until they pay).
@@ -495,7 +509,13 @@ Offer / checkout flow (`trega_functions/src/marketplace.ts`, `payments.ts`):
 - `createCashfreeOrder({listingId?, bidId?, customerPhone, deliveryAddress?})`
  `deliveryAddress` is required when `bidId` is set (accepted-offer
   checkout), validated server-side and stored on the order; the `bidId` path
-  charges exactly the accepted bid amount. The listing must still be
+  charges exactly the accepted bid amount. Checkout reuses the unpaid
+  order created at acceptance (fees, `buyerTotal`, address, delivery type
+  filled in, `paymentStatus` back to `PENDING` after a failed or dropped
+  attempt); older accepted bids with no order doc get one created. If
+  Cashfree order creation itself fails, `paymentStatus` stays `PENDING`
+  so the buyer can retry inside the window. Checkout is refused once the
+  bid's `acceptedAt` is older than 24 hours. The listing must still be
   `live`: the bid stays `accepted` after payment, so without this check
   a second checkout on the same bid would charge again for a sold item.
 - `verifyPayment({orderId})`, server-side payment verification. The app

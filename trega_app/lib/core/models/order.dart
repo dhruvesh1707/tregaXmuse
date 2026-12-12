@@ -8,7 +8,9 @@ import 'user.dart';
 /// Firestore `status` values: `placed` → `pickup_scheduled` → `picked_up` →
 /// `in_transit` → `out_for_delivery` → `delivered`, plus `cancelled` and
 /// `returned`. Payment state is tracked separately in `paymentStatus`
-/// (`PENDING`|`SUCCESS`|`FAILED`|`USER_DROPPED`).
+/// (`PENDING`|`SUCCESS`|`FAILED`|`USER_DROPPED`|`CANCELLED`). The order
+/// is created when the seller accepts the offer, `PENDING` during the
+/// 24 hour payment window, and cancelled if the window ends unpaid.
 enum OrderStatus {
   paymentPending,
   confirmed,
@@ -123,7 +125,7 @@ class Order {
   /// order back to its offer.
   final String? bidId;
   /// Cashfree payment state: `PENDING`, `SUCCESS`, `FAILED`,
-  /// `USER_DROPPED`. Only `SUCCESS` means the buyer paid.
+  /// `USER_DROPPED`, `CANCELLED`. Only `SUCCESS` means the buyer paid.
   final String? paymentStatus;
   /// First delivery, stamped server-side when the order first reaches
   /// delivered (courier webhook or admin update). Starts the 72-hour

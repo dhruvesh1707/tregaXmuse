@@ -12,7 +12,12 @@ import {
   cashfreeBase,
 } from "./config";
 
-export type PaymentStatus = "PENDING" | "SUCCESS" | "FAILED" | "USER_DROPPED";
+export type PaymentStatus =
+  | "PENDING"
+  | "SUCCESS"
+  | "FAILED"
+  | "USER_DROPPED"
+  | "CANCELLED";
 
 /**
  * Public URL of the `cashfreeWebhook` function, Cashfree POSTs payment
@@ -309,6 +314,19 @@ export async function createCashfreeOrderHandler(
   if (bid.status !== "accepted") {
     throw new HttpsError("failed-precondition", "Bid is not accepted yet.");
   }
+  // The buyer has 24 hours from acceptance to pay. After that the
+  // acceptance expires and the order is cancelled, so checkout is
+  // refused here even if the hourly sweep has not run yet. Bids
+  // accepted before acceptedAt existed skip the guard, their age
+  // cannot be proven.
+  const acceptedMs =
+    (bid.acceptedAt as admin.firestore.Timestamp | undefined)?.toMillis?.() ?? 0;
+  if (acceptedMs > 0 && acceptedMs < Date.now() - 24 * 60 * 60 * 1000) {
+    throw new HttpsError(
+      "failed-precondition",
+      "The 24 hour payment window for this offer has ended. Send a new offer to buy this item."
+    );
+  }
   const listingRef = db.collection("listings").doc(bid.listingId as string);
   const amount = bid.amount as number;
   const sellerId = bid.sellerId as string;
@@ -378,27 +396,57 @@ export async function createCashfreeOrderHandler(
   const listingPhotoUrl =
     typeof listingPhotos[0] === "string" ? listingPhotos[0] : undefined;
 
-  // 1. Create the order doc first (payment PENDING).
-  const orderRef = db.collection("orders").doc();
+  // 1. Reuse the unpaid order created at acceptance, so the admin
+  // panel and the buyer see one order for the whole window. It gets
+  // the fees, total, address and delivery type filled in here, and
+  // paymentStatus goes back to PENDING after a failed or dropped
+  // attempt. Single-field query, status filters in code. Accepted
+  // bids from before orders existed at acceptance have no doc yet,
+  // those get one created exactly as before.
+  const existingSnap = await db
+    .collection("orders")
+    .where("bidId", "==", bidId)
+    .limit(10)
+    .get();
+  const existing = existingSnap.docs.find((d) => {
+    const od = d.data();
+    return (
+      od.status === "placed" &&
+      (od.paymentStatus === "PENDING" ||
+        od.paymentStatus === "FAILED" ||
+        od.paymentStatus === "USER_DROPPED")
+    );
+  });
+  const orderRef = existing ? existing.ref : db.collection("orders").doc();
   const orderId = orderRef.id;
   const cfOrderIdStr = `trega_${orderId}`;
-  await orderRef.set({
-    listingId: listingRef.id,
-    listingTitle: (listing.title as string | undefined) ?? "",
-    ...(listingPhotoUrl ? { listingPhotoUrl } : {}),
-    ...(bidId ? { bidId } : {}),
-    ...(deliveryAddress ? { deliveryAddress } : {}),
-    buyerId: uid,
-    sellerId,
-    amount,
-    buyerTotal: fees.buyerTotal,
-    fees: { ...fees },
-    currency: "INR",
-    deliveryType,
-    paymentStatus: "PENDING" satisfies PaymentStatus,
-    status: "placed" satisfies OrderStatus,
-    createdAt: admin.firestore.FieldValue.serverTimestamp(),
-  });
+  if (existing) {
+    await orderRef.update({
+      fees: { ...fees },
+      buyerTotal: fees.buyerTotal,
+      ...(deliveryAddress ? { deliveryAddress } : {}),
+      deliveryType,
+      paymentStatus: "PENDING" satisfies PaymentStatus,
+    });
+  } else {
+    await orderRef.set({
+      listingId: listingRef.id,
+      listingTitle: (listing.title as string | undefined) ?? "",
+      ...(listingPhotoUrl ? { listingPhotoUrl } : {}),
+      ...(bidId ? { bidId } : {}),
+      ...(deliveryAddress ? { deliveryAddress } : {}),
+      buyerId: uid,
+      sellerId,
+      amount,
+      buyerTotal: fees.buyerTotal,
+      fees: { ...fees },
+      currency: "INR",
+      deliveryType,
+      paymentStatus: "PENDING" satisfies PaymentStatus,
+      status: "placed" satisfies OrderStatus,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  }
 
   // 2. Create the Cashfree order.
   // NOTE: when CASHFREE_ENV is unset this silently targets SANDBOX, a
@@ -435,7 +483,10 @@ export async function createCashfreeOrderHandler(
       status: res.status,
       body: text.slice(0, 500),
     });
-    await orderRef.update({ paymentStatus: "FAILED" satisfies PaymentStatus });
+    // paymentStatus stays PENDING on purpose: no payment was attempted
+    // yet, and the buyer can retry checkout on the same order inside
+    // the 24 hour window. FAILED is only for a payment attempt that
+    // Cashfree reports as failed.
     // Include the provider's HTTP status (not its body): 401 = wrong or
     // revoked key, 400 = malformed request, 403 = account not activated.
     // The env is included too: if it says "sandbox" while you test with
@@ -562,6 +613,24 @@ async function applyPaymentSuccess(
 ): Promise<void> {
   const fresh = await orderRef.get();
   if (fresh.data()?.paymentStatus === "SUCCESS") return;
+
+  // Late payment on a cancelled order: the money arrived after the
+  // payment window ended or the seller cancelled, and the listing may
+  // already be open for offers again or sold to someone else. Record
+  // the payment for a manual refund, but apply no sale side effects:
+  // no listing sold, no bid rejection, no sold notifications.
+  if (fresh.data()?.status === "cancelled") {
+    await orderRef.update({
+      paymentStatus: "SUCCESS" satisfies PaymentStatus,
+      paidAt: admin.firestore.FieldValue.serverTimestamp(),
+      latePaymentAfterCancel: true,
+    });
+    logger.error(
+      "applyPaymentSuccess: payment received for a cancelled order, manual refund needed",
+      { orderId: orderRef.id, listingId: order.listingId, buyerId: order.buyerId }
+    );
+    return;
+  }
 
   const db = admin.firestore();
   const batch = db.batch();

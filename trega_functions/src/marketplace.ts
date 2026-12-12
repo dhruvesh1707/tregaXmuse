@@ -75,6 +75,27 @@ function formatINR(amount: number): string {
   return `₹${Math.round(amount).toLocaleString("en-IN")}`;
 }
 
+/** Payment states an order can sit in before money moves. Orders in
+ * one of these states (with status `placed`) are cancelled when the
+ * accepted offer behind them ends without payment. */
+const UNPAID_PAYMENT_STATUSES = ["PENDING", "FAILED", "USER_DROPPED"];
+
+/** Queues the cancellation of one unpaid order on a batch. The order
+ * stays visible in the admin panel under Cancelled, with the reason
+ * recorded, instead of sitting at PENDING forever. */
+function queueOrderCancel(
+  batch: admin.firestore.WriteBatch,
+  orderRef: admin.firestore.DocumentReference,
+  cancelReason: "payment_timeout" | "seller_cancelled"
+): void {
+  batch.update(orderRef, {
+    status: "cancelled",
+    paymentStatus: "CANCELLED",
+    cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
+    cancelReason,
+  });
+}
+
 /** Runs on every new listing: flips it live immediately (reactive
  * moderation, the team reviews new listings and flags suspicious ones
  * after the fact) and notifies the admin inbox. */
@@ -355,18 +376,28 @@ export async function archiveSoldListingsHandler(): Promise<{
  * Hourly: expire accepted offers whose buyer never paid within 24 hours
  * of acceptance (the payment window in the refund policy). The bid goes
  * to `expired`, distinct from seller-rejected so the app can say the
- * offer expired, the listing's `acceptedBidId` reservation is cleared,
- * and both parties are notified. The buyer may offer again afterwards.
+ * offer expired, the listing's `acceptedBidId` reservation is cleared
+ * so the listing is open for offers again, the unpaid order created at
+ * acceptance is cancelled (status `cancelled`, paymentStatus
+ * `CANCELLED`, cancelReason `payment_timeout`) so the admin panel shows
+ * it under Cancelled instead of PENDING forever, and both parties are
+ * notified. The buyer may offer again afterwards.
  *
  * Guards: a bid is skipped when a SUCCESS order already exists for it
  * (paid, even if the payment landed in the same minute), and when a
  * PENDING order was created in the last 30 minutes (payment may be in
  * flight in the Cashfree sheet). Bids without `acceptedAt` (accepted
  * before the field existed) are skipped, their age cannot be proven.
- * Single-field query + in-code filters, no composite index needed.
- * At most 100 expirations per run, four batch writes each, so the
- * 500-write batch limit is never approached; the next hourly run
+ * Single-field queries + in-code filters, no composite index needed.
+ * Batch writes are counted and the run stops before 450 writes, so
+ * the 500-write batch limit is never approached; the next hourly run
  * catches the rest.
+ *
+ * The same run sweeps orphan unpaid orders: `placed` orders older
+ * than 24 hours whose bid is missing or no longer `accepted` (legacy
+ * checkouts started before orders were created at acceptance, or an
+ * acceptance that ended some other way). Those are cancelled the same
+ * way. Orders created in the last 30 minutes are never swept.
  */
 export async function expireAcceptancesHandler(): Promise<{
   expired: number;
@@ -380,9 +411,11 @@ export async function expireAcceptancesHandler(): Promise<{
     .limit(200)
     .get();
   let expired = 0;
+  let writes = 0;
   const batch = db.batch();
+  const cancelledOrderIds = new Set<string>();
   for (const doc of snap.docs) {
-    if (expired >= 100) break;
+    if (expired >= 100 || writes > 430) break;
     const b = doc.data();
     const acceptedAt = b.acceptedAt as admin.firestore.Timestamp | undefined;
     const acceptedMs = acceptedAt?.toMillis?.() ?? 0;
@@ -391,7 +424,7 @@ export async function expireAcceptancesHandler(): Promise<{
     const ordersSnap = await db
       .collection("orders")
       .where("bidId", "==", doc.id)
-      .limit(5)
+      .limit(10)
       .get();
     let skip = false;
     for (const o of ordersSnap.docs) {
@@ -414,11 +447,28 @@ export async function expireAcceptancesHandler(): Promise<{
     const listingSnap = await listingRef.get();
     const listing = listingSnap.data();
     batch.update(doc.ref, { status: "expired" satisfies BidStatus });
-    // Clear the reservation only if it still points at this bid.
+    writes++;
+    // Clear the reservation only if it still points at this bid, so
+    // the listing is ready to accept offers again.
     if (listing && listing.acceptedBidId === doc.id) {
       batch.update(listingRef, {
         acceptedBidId: admin.firestore.FieldValue.delete(),
       });
+      writes++;
+    }
+    // Cancel the unpaid order(s) behind this acceptance. A SUCCESS
+    // order cannot exist here, the guard above already skipped those.
+    for (const o of ordersSnap.docs) {
+      const od = o.data();
+      if (
+        od.status === "placed" &&
+        UNPAID_PAYMENT_STATUSES.includes(od.paymentStatus as string) &&
+        writes < 450
+      ) {
+        queueOrderCancel(batch, o.ref, "payment_timeout");
+        cancelledOrderIds.add(o.id);
+        writes++;
+      }
     }
     const title = (listing?.title as string | undefined) ?? "the item";
     queueNotification(batch, b.buyerId as string, {
@@ -433,9 +483,46 @@ export async function expireAcceptancesHandler(): Promise<{
       title: "An accepted offer expired",
       body: `The accepted ${formatINR(b.amount as number)} offer on “${title}” expired without payment. Your listing is open for offers again.`,
     });
+    writes += 2;
     expired++;
   }
-  if (expired > 0) await batch.commit();
+
+  // Orphan sweep: unpaid `placed` orders older than the payment
+  // window whose bid is gone or no longer accepted. Single-field
+  // query, everything else filtered in code.
+  if (writes < 450) {
+    const placedSnap = await db
+      .collection("orders")
+      .where("status", "==", "placed")
+      .limit(200)
+      .get();
+    for (const o of placedSnap.docs) {
+      if (writes >= 450) break;
+      if (cancelledOrderIds.has(o.id)) continue;
+      const od = o.data();
+      if (!UNPAID_PAYMENT_STATUSES.includes(od.paymentStatus as string)) {
+        continue;
+      }
+      const createdMs =
+        (od.createdAt as admin.firestore.Timestamp | undefined)?.toMillis?.() ?? 0;
+      if (createdMs > inFlightCutoff) continue;
+      const acceptedMs =
+        (od.acceptedAt as admin.firestore.Timestamp | undefined)?.toMillis?.() ?? 0;
+      const ageBaseMs = acceptedMs || createdMs;
+      if (ageBaseMs === 0 || ageBaseMs > cutoff) continue;
+      const bidId = od.bidId as string | undefined;
+      if (bidId) {
+        const bidSnap = await db.collection("bids").doc(bidId).get();
+        if (bidSnap.exists && bidSnap.data()?.status === "accepted") {
+          continue;
+        }
+      }
+      queueOrderCancel(batch, o.ref, "payment_timeout");
+      cancelledOrderIds.add(o.id);
+      writes++;
+    }
+  }
+  if (writes > 0) await batch.commit();
   return { expired };
 }
 
@@ -609,7 +696,13 @@ export async function placeBidHandler(
 
 /**
  * Seller accepts one bid; every other open bid on the same listing is
- * auto-rejected. The buyer then pays via createCashfreeOrder({bidId}).
+ * auto-rejected. The order doc is created here, paymentStatus PENDING
+ * and status placed, so the admin panel shows the order as payment
+ * pending during the 24 hour window and the buyer sees it in My
+ * Orders. Checkout (createCashfreeOrder) reuses this doc and fills in
+ * fees and the delivery address. If the window ends unpaid, the
+ * hourly expireAcceptances sweep cancels the order and clears the
+ * listing reservation.
  */
 export async function acceptBidHandler(
   uid: string,
@@ -662,6 +755,29 @@ export async function acceptBidHandler(
       acceptedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     tx.update(listingRef, { acceptedBidId: bidId });
+
+    // Create the order now, unpaid. Fees, buyerTotal and the delivery
+    // address are filled in at checkout on this same doc.
+    const listingPhotos = Array.isArray(listing.photos) ? listing.photos : [];
+    const listingPhotoUrl =
+      typeof listingPhotos[0] === "string" ? listingPhotos[0] : undefined;
+    tx.set(db.collection("orders").doc(), {
+      listingId: bid.listingId as string,
+      listingTitle: (listing.title as string | undefined) ?? "",
+      ...(listingPhotoUrl ? { listingPhotoUrl } : {}),
+      bidId,
+      buyerId: bid.buyerId as string,
+      sellerId: (bid.sellerId as string | undefined) ?? (listing.sellerId as string),
+      amount: bid.amount as number,
+      currency: "INR",
+      paymentStatus: "PENDING",
+      status: "placed",
+      acceptedAt: admin.firestore.FieldValue.serverTimestamp(),
+      paymentDeadline: admin.firestore.Timestamp.fromMillis(
+        Date.now() + 24 * 60 * 60 * 1000
+      ),
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
 
     for (const doc of others.docs) {
       if (doc.id !== bidId && doc.data().status === "open") {
@@ -750,7 +866,9 @@ export async function rejectBidHandler(
 /**
  * Seller cancels an accepted offer (e.g. the buyer never paid). The offer
  * goes back to `rejected` so the buyer may offer again, the listing's
- * `acceptedBidId` reservation is cleared, and the buyer is notified.
+ * `acceptedBidId` reservation is cleared, the unpaid order behind the
+ * acceptance is cancelled (cancelReason `seller_cancelled`) so the
+ * admin panel shows it under Cancelled, and the buyer is notified.
  */
 export async function cancelAcceptanceHandler(
   uid: string,
@@ -798,7 +916,23 @@ export async function cancelAcceptanceHandler(
     cancelledListingId = bid.listingId as string;
   });
 
+  // Cancel the unpaid order(s) behind this acceptance, in the same
+  // batch as the buyer notification. A SUCCESS order is never touched.
+  const ordersSnap = await db
+    .collection("orders")
+    .where("bidId", "==", bidId)
+    .limit(10)
+    .get();
   const batch = db.batch();
+  for (const o of ordersSnap.docs) {
+    const od = o.data();
+    if (
+      od.status === "placed" &&
+      UNPAID_PAYMENT_STATUSES.includes(od.paymentStatus as string)
+    ) {
+      queueOrderCancel(batch, o.ref, "seller_cancelled");
+    }
+  }
   queueNotification(batch, buyerId, {
     type: NotificationType.bidRejected,
     data: { listingId: cancelledListingId, bidId },

@@ -11,6 +11,7 @@ import { formatAddressLines, formatDateTime, formatINR, timeAgo } from '../utils
 const PAGE_SIZE = 20;
 const TABS: Array<{ key: string; label: string }> = [
   { key: 'all', label: 'All' },
+  { key: 'payment_pending', label: 'Payment pending' },
   { key: 'placed', label: 'Placed' },
   { key: 'pickup_scheduled', label: 'Pickup scheduled' },
   { key: 'picked_up', label: 'Picked up' },
@@ -51,6 +52,7 @@ const PAYMENT_TONE: Record<string, string> = {
   SUCCESS: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
   FAILED: 'bg-red-100 text-red-800 ring-red-200',
   USER_DROPPED: 'bg-stone-200 text-stone-700 ring-stone-300',
+  CANCELLED: 'bg-stone-200 text-stone-700 ring-stone-300',
 };
 
 export default function Orders() {

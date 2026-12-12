@@ -17,7 +17,7 @@ export type OrderStatus =
   | 'delivered'
   | 'cancelled'
   | 'returned';
-export type PaymentStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'USER_DROPPED';
+export type PaymentStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'USER_DROPPED' | 'CANCELLED';
 export type BidStatus = 'open' | 'accepted' | 'rejected' | 'expired' | 'countered';
 
 /** Photo/video item for the gallery (built from photos + videoUrl). */

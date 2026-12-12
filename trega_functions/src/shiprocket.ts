@@ -890,6 +890,9 @@ export async function onOrderPaidHandler(
   if (!after) return;
   if (before?.paymentStatus === "SUCCESS") return;
   if (after.paymentStatus !== "SUCCESS") return;
+  // A late payment on a cancelled order is recorded for manual
+  // refund only. Never book a shipment for it.
+  if (after.status === "cancelled") return;
   if (after.shipmentStatus) return;
   const db = admin.firestore();
   const orderRef = db.collection("orders").doc(orderId);

@@ -227,7 +227,13 @@ class _OrderCard extends ConsumerWidget {
                                     ),
                             ),
                             StatusChip.order(
-                              order.status.label,
+                              // Wire status `placed` maps to confirmed.
+                              // Inside the 24 hour payment window the
+                              // order is not confirmed yet, say so.
+                              order.status == OrderStatus.confirmed &&
+                                      order.paymentStatus == 'PENDING'
+                                  ? 'Payment pending'
+                                  : order.status.label,
                               isTerminal: order.status.isTerminal,
                             ),
                           ],
