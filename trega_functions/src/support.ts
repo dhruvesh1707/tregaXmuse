@@ -251,3 +251,36 @@ export async function closeSupportTicketHandler(
   await batch.commit();
   return { closed: true as const };
 }
+
+/** Marks a ticket read for the caller: the owner clears
+ * unreadForUser, an admin clears unreadForAdmin. Opening the
+ * thread is what makes the unread dot honest; replies and closes
+ * also clear their side's flag. Idempotent. */
+export async function markSupportTicketReadHandler(
+  uid: string,
+  isAdmin: boolean,
+  input: { ticketId?: string }
+): Promise<{ read: true }> {
+  const { ticketId } = input;
+  assertDocId(ticketId, "ticketId");
+
+  const db = admin.firestore();
+  const ticketRef = db.collection("supportTickets").doc(ticketId);
+  const ticketSnap = await ticketRef.get();
+  const ticket = ticketSnap.data();
+  if (!ticketSnap.exists || !ticket) {
+    throw new HttpsError("not-found", "Ticket not found.");
+  }
+  const ownerUid = ticket.uid as string;
+  if (!isAdmin && ownerUid !== uid) {
+    throw new HttpsError("permission-denied", "This ticket is not yours.");
+  }
+  const field = isAdmin ? "unreadForAdmin" : "unreadForUser";
+  if (ticket[field] === true) {
+    await ticketRef.update({
+      [field]: false,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  }
+  return { read: true as const };
+}

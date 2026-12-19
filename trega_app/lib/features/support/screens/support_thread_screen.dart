@@ -57,6 +57,19 @@ class _SupportThreadScreenState extends ConsumerState<SupportThreadScreen> {
   int _nonce = 0;
 
   @override
+  void initState() {
+    super.initState();
+    // Opening the thread marks it read so the unread dot clears.
+    // Best effort: a failure leaves the dot until the next reply.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref
+          .read(functionsServiceProvider)
+          .markSupportTicketRead(ticketId: widget.ticketId)
+          .catchError((_) {});
+    });
+  }
+
+  @override
   void dispose() {
     _replyController.dispose();
     _scrollController.dispose();

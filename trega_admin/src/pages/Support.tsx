@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   closeSupportTicket,
+  markSupportTicketRead,
   replySupportTicket,
   useSupportMessages,
   useSupportTickets,
@@ -42,6 +43,13 @@ export default function Support() {
     const hit = rows.find((t) => t.id === wantedId);
     if (hit) setSelected(hit);
   }, [wantedId, rows, selected?.id]);
+
+  // Opening a thread marks it read for the admin side.
+  useEffect(() => {
+    if (!selected?.id || !selected.unreadForAdmin) return;
+    void markSupportTicketRead(selected.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id]);
 
   // Keep the open thread header in step with the queue row (status
   // flips to answered after a reply, closed after a close).

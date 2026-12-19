@@ -23,7 +23,11 @@ import * as logger from "firebase-functions/logger";
  *   courier, admin and sweep transitions all count exactly once.
  * - gmvPaid: sum of order.amount for completed sales, incremented
  *   once in applyPaymentSuccess and guarded by the metricsCounted
- *   marker on the order. A late payment on a cancelled order is
+ *   marker on the order.
+ * - paidOrders: count of those same completed sales (paymentStatus
+ *   SUCCESS, excluding late payments awaiting manual refund),
+ *   incremented with gmvPaid under the same marker. It is the
+ *   dispute-rate denominator. A late payment on a cancelled order is
  *   excluded: that money is pending a manual refund, not a sale.
  * - disputesTotal / disputesOpen: fileDispute and resolveDispute.
  * - settlementsPendingTotal: sum of sellerPayout over orders whose
@@ -184,6 +188,7 @@ export async function recomputeMetricsHandler(
     .get();
   const ordersByStatus: Record<string, number> = {};
   let gmvPaid = 0;
+  let paidOrders = 0;
   let settlementsPendingTotal = 0;
   let settlementsPaidTotal = 0;
   for (const doc of ordersSnap.docs) {
@@ -198,6 +203,7 @@ export async function recomputeMetricsHandler(
       typeof o.amount === "number"
     ) {
       gmvPaid += o.amount;
+      paidOrders++;
     }
     if (o.settlementStatus === "eligible") {
       settlementsPendingTotal += payoutAmountOf(o);
@@ -244,6 +250,7 @@ export async function recomputeMetricsHandler(
     offersTotal,
     ordersByStatus,
     gmvPaid,
+    paidOrders,
     disputesTotal: disputesSnap.size,
     disputesOpen,
     settlementsPendingTotal,

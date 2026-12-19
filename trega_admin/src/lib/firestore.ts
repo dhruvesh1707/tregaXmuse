@@ -2040,6 +2040,21 @@ const ackAdminAlertFn = httpsCallable<{ alertId: string }, { acknowledged: boole
 
 /** Acknowledges one ops alert. The alert stays in the list under the
  * acknowledged tab; a fresh occurrence writes a new alert. */
+const markSupportTicketReadFn = httpsCallable<{ ticketId: string }, { read: boolean }>(
+  functions,
+  'markSupportTicketRead',
+);
+
+/** Clears the admin unread flag when a ticket thread is opened.
+ * Best effort: a failure only leaves the dot until the next reply. */
+export async function markSupportTicketRead(ticketId: string): Promise<void> {
+  try {
+    await markSupportTicketReadFn({ ticketId });
+  } catch {
+    // Best effort only; the queue dot is not worth an error banner.
+  }
+}
+
 export async function ackAdminAlert(alertId: string): Promise<void> {
   try {
     await ackAdminAlertFn({ alertId });

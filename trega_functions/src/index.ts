@@ -96,6 +96,7 @@ import {
 import {
   closeSupportTicketHandler,
   createSupportTicketHandler,
+  markSupportTicketReadHandler,
   replySupportTicketHandler,
 } from "./support";
 import { ackAdminAlertHandler, opsAlertSweepHandler } from "./opsAlerts";
@@ -835,6 +836,15 @@ export const closeSupportTicket = onCall(async (request) => {
   await rateLimit("support", { uid, ip: ipOf(request) });
   const isAdmin = request.auth?.token?.admin === true;
   return closeSupportTicketHandler(uid, isAdmin, {
+    ticketId: request.data?.ticketId,
+  });
+});
+
+export const markSupportTicketRead = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("supportRead", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return markSupportTicketReadHandler(uid, isAdmin, {
     ticketId: request.data?.ticketId,
   });
 });

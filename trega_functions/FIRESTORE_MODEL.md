@@ -388,7 +388,7 @@ the Shiprocket panel.
 | buyerConfirmedAt | timestamp? | when the buyer confirmed receipt via `confirmDelivery` |
 | deliveryProof | string? | `buyer_confirmed` or `courier_timeout` (the 48-hour sweep confirmed it) |
 | aggregatesCounted | boolean? | set once when the order's completed sale and purchase were counted into the user aggregates |
-| metricsCounted | boolean? | set once when the order's amount was counted into `metricsCounters/global.gmvPaid` by `applyPaymentSuccess`; late payments on cancelled orders are never counted |
+| metricsCounted | boolean? | set once when the order's amount was counted into `metricsCounters/global.gmvPaid, paidOrders (count of the same completed sales, the dispute-rate denominator)` by `applyPaymentSuccess`; late payments on cancelled orders are never counted |
 | statusHistory | array? | order timeline: `{status, at, by: system\|buyer\|seller\|admin\|courier, note?}` entries appended on every status or payment transition by `appendStatusHistory` (`orderHistory.ts`); absent on legacy orders, whose timeline falls back to the existing timestamp fields |
 | cfOrderId | number? | Cashfree order id |
 | cfOrderRef | string? | our `trega_<orderId>` reference |
@@ -837,7 +837,7 @@ Writers (feature build 2026-12-19):
   `settlement_eligible` (when a payout becomes payable).
 
 Writers (commit 2, 2026-12-19):
-- `replySupportTicket` / `closeSupportTicket` (admin side) →
+- `replySupportTicket` / `closeSupportTicket, markSupportTicketRead (clears the caller side unread flag on thread open)` (admin side) →
   `support_reply` to the ticket owner, `data.ticketId` deep-links
   to the ticket thread.
 - `processReferralRewards` → `referral_reward_ready` to each

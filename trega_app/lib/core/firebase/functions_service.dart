@@ -392,6 +392,16 @@ class FunctionsService {
         .call({'ticketId': ticketId});
   }
 
+  /// Clears the unread flag for the signed-in user on this ticket.
+  /// Fire and forget from the thread screen: a failure only means
+  /// the dot survives until the next reply, so it never blocks
+  /// reading the thread.
+  Future<void> markSupportTicketRead({required String ticketId}) async {
+    await _functions
+        .httpsCallable('markSupportTicketRead')
+        .call({'ticketId': ticketId});
+  }
+
   // ------------------------------------------------------------- referrals
 
   /// The caller's referral code and attribution state.

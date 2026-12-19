@@ -727,7 +727,8 @@ async function applyPaymentSuccess(
 
   const db = admin.firestore();
   const batch = db.batch();
-  // Metrics: count this sale into gmvPaid exactly once. The
+  // Metrics: count this sale into gmvPaid and paidOrders exactly
+  // once. The
   // metricsCounted marker rides the same batch as the increment,
   // and the SUCCESS guard above already returns early on repeats,
   // so the webhook and verifyPayment racing cannot double-count.
@@ -749,6 +750,7 @@ async function applyPaymentSuccess(
   if (countGmv) {
     queueMetrics(batch, {
       gmvPaid: admin.firestore.FieldValue.increment(order.amount as number),
+      paidOrders: admin.firestore.FieldValue.increment(1),
     });
   }
   batch.update(db.collection("listings").doc(order.listingId as string), {
