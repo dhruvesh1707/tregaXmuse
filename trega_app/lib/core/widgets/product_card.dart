@@ -58,7 +58,17 @@ class ProductCard extends ConsumerWidget {
     final city = listing.city.trim();
     // Tactile press: the whole card dips slightly on touch-down, like an
     // iOS collection cell. Tap handling comes from the card's InkWell.
-    return PressScale(
+    // One spoken summary per card: title, price, city. The
+    // wishlist heart keeps its own button semantics inside.
+    return Semantics(
+      container: true,
+      button: true,
+      label: '${product.title}, ${formatINR(listing.price)}'
+          '${dropped ? ', price dropped from ${formatINR(listing.previousPrice!)}' : ''}'
+          ', ${product.condition.label}'
+          '${expressEligible ? ', Express delivery available' : ''}'
+          '${city.isEmpty ? '' : ', $city'}',
+      child: PressScale(
       child: Container(
         decoration: BoxDecoration(
           color: Colors.white,
@@ -90,6 +100,9 @@ class ProductCard extends ConsumerWidget {
                             child: TregaNetworkImage(
                               imageUrl: product.imageUrls.first,
                               fit: BoxFit.cover,
+                              // The card label covers the
+                              // photo; a second image label
+                              // would read the title twice.
                               // Decode at card size, not full camera
                               // resolution: a 4000px photo decodes to
                               // ~48 MB of RAM and janks the scroll.
@@ -124,7 +137,10 @@ class ProductCard extends ConsumerWidget {
                         Positioned(
                           top: 8,
                           left: 8,
-                          child: ConditionBadge(condition: product.condition),
+                          child: ExcludeSemantics(
+                            child: ConditionBadge(
+                                condition: product.condition),
+                          ),
                         ),
                         Positioned(
                           top: 4,
@@ -139,22 +155,25 @@ class ProductCard extends ConsumerWidget {
                           const Positioned(
                             bottom: 8,
                             left: 8,
-                            child: ExpressBadge(),
+                            child: ExcludeSemantics(child: ExpressBadge()),
                           ),
                         if (dropped)
                           Positioned(
                             bottom: 8,
                             right: 8,
+                            child: ExcludeSemantics(
                             child: PriceDropPill(
                               price: listing.price,
                               previousPrice: listing.previousPrice!,
                             ),
                           ),
+                          ),
                       ],
                     ),
                   ),
                 ),
-                Padding(
+                ExcludeSemantics(
+                  child: Padding(
                   padding: const EdgeInsets.all(10),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -168,15 +187,19 @@ class ProductCard extends ConsumerWidget {
                       const SizedBox(height: 4),
                       Row(
                         children: [
-                          Text(
-                            formatINR(listing.price),
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(
-                                  color: AppColors.primary,
-                                  fontWeight: FontWeight.w800,
-                                ),
+                          Flexible(
+                            child: Text(
+                              formatINR(listing.price),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(
+                                    color: AppColors.primary,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                            ),
                           ),
                           if (dropped) ...[
                             const SizedBox(width: 6),
@@ -209,11 +232,13 @@ class ProductCard extends ConsumerWidget {
                       ),
                     ],
                   ),
+                  ),
                 ),
               ],
             ),
           ),
         ),
+      ),
       ),
     );
   }

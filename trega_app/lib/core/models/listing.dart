@@ -101,6 +101,14 @@ class Listing {
   /// True when the pickup point came from a GPS fix, false for
   /// manual address entry.
   final bool locationVerified;
+
+  /// Server-computed relevance score for the Recommended sort.
+  /// The server blends recency, seller rating, listing
+  /// completeness, price sanity and view velocity into one
+  /// number at publish and on price edits. Null on listings
+  /// published before ranking shipped; the sort treats null as
+  /// 0 and falls back to newest first among equals.
+  final double? rankScore;
   /// Packed parcel size for courier shipping, captured in the sell
   /// flow (prefilled from category defaults, editable by the seller).
   /// Null for listings published before parcel capture shipped; the
@@ -132,6 +140,7 @@ class Listing {
     this.pickupLatApprox,
     this.pickupLngApprox,
     this.locationVerified = false,
+    this.rankScore,
     this.weightKg,
     this.lengthCm,
     this.breadthCm,
@@ -166,6 +175,7 @@ class Listing {
       pickupLatApprox: (json['pickup_lat_approx'] as num?)?.toDouble(),
       pickupLngApprox: (json['pickup_lng_approx'] as num?)?.toDouble(),
       locationVerified: json['location_verified'] as bool? ?? false,
+      rankScore: (json['rank_score'] as num?)?.toDouble(),
       createdAt: DateTime.parse(json['created_at'] as String),
       viewsCount: json['views_count'] as int? ?? 0,
       likesCount: json['likes_count'] as int? ?? 0,
@@ -191,6 +201,7 @@ class Listing {
       'pickup_lat_approx': pickupLatApprox,
       'pickup_lng_approx': pickupLngApprox,
       'location_verified': locationVerified,
+      'rank_score': rankScore,
       'created_at': createdAt.toIso8601String(),
       'views_count': viewsCount,
       'likes_count': likesCount,
@@ -212,6 +223,7 @@ class Listing {
       double? pickupLatApprox,
       double? pickupLngApprox,
       bool? locationVerified,
+      double? rankScore,
       double? weightKg,
       double? lengthCm,
       double? breadthCm,
@@ -234,6 +246,7 @@ class Listing {
       pickupLatApprox: pickupLatApprox ?? this.pickupLatApprox,
       pickupLngApprox: pickupLngApprox ?? this.pickupLngApprox,
       locationVerified: locationVerified ?? this.locationVerified,
+      rankScore: rankScore ?? this.rankScore,
       weightKg: weightKg ?? this.weightKg,
       lengthCm: lengthCm ?? this.lengthCm,
       breadthCm: breadthCm ?? this.breadthCm,
@@ -305,6 +318,7 @@ extension ListingFirestore on Listing {
       pickupLatApprox: (data['pickupLatApprox'] as num?)?.toDouble(),
       pickupLngApprox: (data['pickupLngApprox'] as num?)?.toDouble(),
       locationVerified: data['locationVerified'] as bool? ?? false,
+      rankScore: (data['rankScore'] as num?)?.toDouble(),
       weightKg: (data['weightKg'] as num?)?.toDouble(),
       lengthCm: (data['lengthCm'] as num?)?.toDouble(),
       breadthCm: (data['breadthCm'] as num?)?.toDouble(),

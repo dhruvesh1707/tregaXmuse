@@ -28,6 +28,14 @@ class AppUser {
   final int completedSales;
   final int completedPurchases;
 
+  /// This user's shareable referral code. Server-generated;
+  /// null until the referral program first issues one.
+  final String? referralCode;
+
+  /// Uid of the user who referred this account, set once at
+  /// signup by the `attributeReferral` callable. Server-written.
+  final String? referredBy;
+
   /// True when an admin banned this account. Server-written only.
   final bool banned;
   final DateTime? bannedAt;
@@ -48,6 +56,8 @@ class AppUser {
     this.ratingCount = 0,
     this.completedSales = 0,
     this.completedPurchases = 0,
+    this.referralCode,
+    this.referredBy,
     this.banned = false,
     this.bannedAt,
     this.banReason,
@@ -77,6 +87,8 @@ class AppUser {
               .toInt(),
       completedSales: (json['completed_sales'] as num? ?? 0).toInt(),
       completedPurchases: (json['completed_purchases'] as num? ?? 0).toInt(),
+      referralCode: json['referral_code'] as String?,
+      referredBy: json['referred_by'] as String?,
       banned: json['banned'] as bool? ?? false,
       bannedAt: json['banned_at'] == null
           ? null
@@ -103,6 +115,8 @@ class AppUser {
       'rating_count': ratingCount,
       'completed_sales': completedSales,
       'completed_purchases': completedPurchases,
+      'referral_code': referralCode,
+      'referred_by': referredBy,
       'banned': banned,
       'banned_at': bannedAt?.toIso8601String(),
       'ban_reason': banReason,
@@ -141,6 +155,8 @@ extension AppUserFirestore on AppUser {
       ratingCount: ratingCount,
       completedSales: (data['completedSales'] as num? ?? 0).toInt(),
       completedPurchases: (data['completedPurchases'] as num? ?? 0).toInt(),
+      referralCode: data['referralCode'] as String?,
+      referredBy: data['referredBy'] as String?,
       banned: data['banned'] as bool? ?? false,
       bannedAt: data['bannedAt'] == null
           ? null

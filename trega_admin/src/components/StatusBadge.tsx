@@ -29,6 +29,31 @@ const TONES: Record<string, string> = {
   'Fraud or scam': 'bg-red-100 text-red-800 ring-red-200',
   'Inappropriate content': 'bg-orange-100 text-orange-800 ring-orange-200',
   'Wrong category': 'bg-sky-100 text-sky-800 ring-sky-200',
+  // support tickets
+  answered: 'bg-sky-100 text-sky-800 ring-sky-200',
+  closed: 'bg-stone-200 text-stone-700 ring-stone-300',
+  // support categories
+  order: 'bg-sky-100 text-sky-800 ring-sky-200',
+  payment: 'bg-violet-100 text-violet-800 ring-violet-200',
+  listing: 'bg-indigo-100 text-indigo-800 ring-indigo-200',
+  kyc: 'bg-amber-100 text-amber-800 ring-amber-200',
+  account: 'bg-stone-200 text-stone-700 ring-stone-300',
+  other: 'bg-stone-200 text-stone-700 ring-stone-300',
+  // ops alerts
+  acknowledged: 'bg-stone-200 text-stone-700 ring-stone-300',
+  high: 'bg-red-100 text-red-800 ring-red-200',
+  medium: 'bg-amber-100 text-amber-800 ring-amber-200',
+  low: 'bg-stone-200 text-stone-700 ring-stone-300',
+  // settlements and referral payouts
+  eligible: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
+  paid: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
+  pending_details: 'bg-amber-100 text-amber-800 ring-amber-200',
+  ready: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
+  // referrals
+  attributed: 'bg-sky-100 text-sky-800 ring-sky-200',
+  ordered: 'bg-amber-100 text-amber-800 ring-amber-200',
+  rewarded: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
+  blocked: 'bg-red-100 text-red-800 ring-red-200',
   // roles / misc
   admin: 'bg-trega-100 text-trega-700 ring-trega-200',
   seller: 'bg-gold-300/40 text-gold-600 ring-gold-400/40',

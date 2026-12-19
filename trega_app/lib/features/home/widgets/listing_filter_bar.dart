@@ -56,6 +56,13 @@ class ListingFilterBar extends ConsumerWidget {
 
   final bool showSaveSearch;
 
+  /// Sort choice shown as a chip row when [onSortChanged] is
+  /// set. Recommended sorts by the server `rankScore`; Newest
+  /// is chronological. Sorting runs client-side over the
+  /// loaded pages.
+  final FeedSort sort;
+  final ValueChanged<FeedSort>? onSortChanged;
+
   const ListingFilterBar({
     super.key,
     required this.filter,
@@ -65,6 +72,8 @@ class ListingFilterBar extends ConsumerWidget {
     this.saveQuery = '',
     this.saveCategoryId,
     this.showSaveSearch = true,
+    this.sort = FeedSort.recommended,
+    this.onSortChanged,
   });
 
   Future<void> _saveSearch(BuildContext context, WidgetRef ref) async {
@@ -154,6 +163,19 @@ class ListingFilterBar extends ConsumerWidget {
                 ),
             ],
           ),
+          if (onSortChanged != null)
+            _chipRow(
+              context,
+              label: 'Sort',
+              chips: [
+                for (final option in FeedSort.values)
+                  _FilterChip(
+                    label: option.label,
+                    selected: sort == option,
+                    onTap: () => onSortChanged!(option),
+                  ),
+              ],
+            ),
           _chipRow(
             context,
             label: 'Price',
@@ -240,6 +262,11 @@ class ListingFilterBar extends ConsumerWidget {
     required String label,
     required List<Widget> chips,
   }) {
+    // Row height follows the text scale so chip labels never
+    // clip at large accessibility text sizes; 48dp is the
+    // floor, not a fixed height.
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final rowHeight = (48 * textScale.clamp(1.0, 1.8)).toDouble();
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Row(
@@ -260,7 +287,7 @@ class ListingFilterBar extends ConsumerWidget {
           ),
           Expanded(
             child: SizedBox(
-              height: 48,
+              height: rowHeight,
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 children: chips,
@@ -292,8 +319,12 @@ class _FilterChip extends StatelessWidget {
     const radius = BorderRadius.all(Radius.circular(999));
     return Padding(
       padding: const EdgeInsets.only(right: 8),
-      child: Pressable(
-        child: ConstrainedBox(
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: label,
+        child: Pressable(
+          child: ConstrainedBox(
           constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
           child: Material(
             color: selected ? AppColors.primary : AppColors.surface,
@@ -328,6 +359,7 @@ class _FilterChip extends StatelessWidget {
                 ),
               ),
             ),
+          ),
           ),
         ),
       ),

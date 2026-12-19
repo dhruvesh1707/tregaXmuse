@@ -53,6 +53,31 @@ service firebase.storage {
         && under10MB();
     }
 
+    // ── supportMedia/{ticketId}/… ───────────────────────────────
+    // Support ticket photos. Only the ticket owner may upload
+    // (images under 10 MB); the owner and admins may read them.
+    // The ticket must exist first, so the client creates the
+    // ticket through the callable, uploads here, then attaches
+    // the URL with a reply. The validateUpload trigger checks the
+    // magic bytes behind the content type.
+    match /supportMedia/{ticketId}/{fileName} {
+      allow read: if signedIn()
+        && (firestore.get(
+             /databases/(default)/documents/supportTickets/$(ticketId)
+           ).data.uid == request.auth.uid
+           || request.auth.token.admin == true);
+      allow create, update: if signedIn()
+        && isImage()
+        && under10MB()
+        && firestore.get(
+             /databases/(default)/documents/supportTickets/$(ticketId)
+           ).data.uid == request.auth.uid;
+      allow delete: if signedIn()
+        && firestore.get(
+             /databases/(default)/documents/supportTickets/$(ticketId)
+           ).data.uid == request.auth.uid;
+    }
+
     // ── disputeEvidence/{orderId}/… ─────────────────────────────
     // Evidence photos for a delivery report. Only the order's buyer
     // may upload (images under 10 MB); the buyer, the seller and

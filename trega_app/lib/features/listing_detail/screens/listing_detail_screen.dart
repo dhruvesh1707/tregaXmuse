@@ -394,14 +394,20 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                               child: image,
                             )
                           : image;
-                      return GestureDetector(
-                        onTap: () => _openGallery(
-                          context,
-                          product.imageUrls,
-                          _hasVideo(listing) ? i + 1 : i,
-                          listing: listing,
+                      return Semantics(
+                        button: true,
+                        label: 'Photo ${i + 1} of '
+                            '${product.imageUrls.length}, '
+                            '${product.title}. Tap to view full screen',
+                        child: GestureDetector(
+                          onTap: () => _openGallery(
+                            context,
+                            product.imageUrls,
+                            _hasVideo(listing) ? i + 1 : i,
+                            listing: listing,
+                          ),
+                          child: page,
                         ),
-                        child: page,
                       );
                     },
                   ),
@@ -412,23 +418,30 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                     Positioned(
                       bottom: 16,
                       right: 16,
-                      child: GestureDetector(
-                        onTap: () => _openGallery(
-                          context,
-                          product.imageUrls,
-                          0,
-                          listing: listing,
-                        ),
-                        child: Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: const BoxDecoration(
-                            color: AppColors.surface,
-                            shape: BoxShape.circle,
+                      child: Semantics(
+                        button: true,
+                        label: 'Watch the item video',
+                        child: GestureDetector(
+                          onTap: () => _openGallery(
+                            context,
+                            product.imageUrls,
+                            0,
+                            listing: listing,
                           ),
-                          child: const Icon(
-                            PhosphorIconsRegular.play,
-                            size: 20,
-                            color: AppColors.primary,
+                          child: Container(
+                            // 44dp target (was 40 with 10 padding).
+                            width: 44,
+                            height: 44,
+                            alignment: Alignment.center,
+                            decoration: const BoxDecoration(
+                              color: AppColors.surface,
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(
+                              PhosphorIconsRegular.play,
+                              size: 20,
+                              color: AppColors.primary,
+                            ),
                           ),
                         ),
                       ),
@@ -443,7 +456,8 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          AnimatedSmoothIndicator(
+                          ExcludeSemantics(
+                            child: AnimatedSmoothIndicator(
                             activeIndex: _page,
                             count: product.imageUrls.length,
                             effect: ExpandingDotsEffect(
@@ -453,6 +467,7 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                               expansionFactor: 2.2,
                               activeDotColor: AppColors.accent,
                               dotColor: AppColors.onEspressoSecondary,
+                            ),
                             ),
                           ),
                         ],
@@ -470,6 +485,7 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
               Builder(
                 builder: (shareBtnContext) => IconButton(
                   icon: const Icon(PhosphorIconsRegular.shareNetwork),
+                  tooltip: 'Share listing',
                   onPressed: () => _shareListing(shareBtnContext, listing),
                 ),
               ),

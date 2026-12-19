@@ -8,6 +8,7 @@ import {
   initialStatusHistory,
   statusHistoryUpdate,
 } from "./orderHistory";
+import { queueMetrics } from "./metrics";
 import {
   CASHFREE_API_VERSION,
   CASHFREE_APP_ID,
@@ -726,15 +727,30 @@ async function applyPaymentSuccess(
 
   const db = admin.firestore();
   const batch = db.batch();
+  // Metrics: count this sale into gmvPaid exactly once. The
+  // metricsCounted marker rides the same batch as the increment,
+  // and the SUCCESS guard above already returns early on repeats,
+  // so the webhook and verifyPayment racing cannot double-count.
+  // The late-payment branch above deliberately does not count:
+  // that money is pending a manual refund, not a sale.
+  const countGmv =
+    fresh.data()?.metricsCounted !== true &&
+    typeof order.amount === "number";
   batch.update(orderRef, {
     paymentStatus: "SUCCESS" satisfies PaymentStatus,
     paidAt: admin.firestore.FieldValue.serverTimestamp(),
+    ...(countGmv ? { metricsCounted: true } : {}),
     ...statusHistoryUpdate({
       status: "payment_success",
       by: "system",
       note: "Payment received.",
     }),
   });
+  if (countGmv) {
+    queueMetrics(batch, {
+      gmvPaid: admin.firestore.FieldValue.increment(order.amount as number),
+    });
+  }
   batch.update(db.collection("listings").doc(order.listingId as string), {
     status: "sold",
     soldAt: admin.firestore.FieldValue.serverTimestamp(),

@@ -1084,9 +1084,14 @@ class _DeliveryOptionTile extends StatelessWidget {
                 ),
               ),
               if (selected)
-                const Icon(
-                  PhosphorIconsRegular.checkCircle,
-                  color: AppColors.accent,
+                // Decorative: the tile text and selected state
+                // carry the meaning. Accent on the espresso
+                // tile passes contrast as an icon.
+                const ExcludeSemantics(
+                  child: Icon(
+                    PhosphorIconsRegular.checkCircle,
+                    color: AppColors.accent,
+                  ),
                 )
               else
                 Container(

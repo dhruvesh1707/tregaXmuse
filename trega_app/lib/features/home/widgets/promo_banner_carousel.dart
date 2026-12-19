@@ -23,6 +23,16 @@ import '../../sell/screens/sell_flow_screen.dart';
 /// The carousel auto-advances every few seconds and the dots animate.
 /// Tapping a card opens the screen it promotes, or explains the promo
 /// in a dialog for informational slides.
+/// Total carousel height including the 12px shadow room,
+/// growing with the text scale so card copy never overflows
+/// at large accessibility text sizes. Home derives its
+/// header overlap from this (half the card height), keeping
+/// the half-on-header composition at every scale.
+double promoCarouselHeight(BuildContext context) {
+  final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+  return 180 * textScale.clamp(1.0, 1.5);
+}
+
 class PromoBannerCarousel extends StatefulWidget {
   const PromoBannerCarousel({super.key});
 
@@ -121,11 +131,11 @@ class _PromoBannerCarouselState extends State<PromoBannerCarousel> {
     // active index: a viewport-level overlay can never line up with
     // the card's content edge on every screen width.
     return SizedBox(
-      // 168-tall card plus 12px of shadow room below it, so the
-      // card's warm shadow can breathe instead of clipping at the
-      // viewport edge. The home header overlaps the top half of
-      // the card; see _promoCardOverlap in home_screen.dart.
-      height: 180,
+      // Card plus 12px of shadow room below it, so the card's
+      // warm shadow can breathe instead of clipping at the
+      // viewport edge. The home header overlaps the top half
+      // of the card; see promoCarouselHeight.
+      height: promoCarouselHeight(context),
       child: PageView.builder(
         controller: _controller,
         itemCount: _slides.length,
@@ -166,7 +176,10 @@ class _PromoCard extends StatelessWidget {
       // Bottom 12px is the shadow room: the card itself stays
       // 168 tall and the warm shadow paints into the gap below.
       padding: const EdgeInsets.fromLTRB(6, 0, 6, 12),
-      child: GestureDetector(
+      child: Semantics(
+        button: true,
+        label: '${slide.title}. ${slide.cta}',
+        child: GestureDetector(
         onTap: () => _onSlideTap(context, slide),
         child: Container(
           decoration: BoxDecoration(
@@ -220,14 +233,17 @@ class _PromoCard extends StatelessWidget {
                         child: _PromoCopy(slide: slide),
                       ),
                       const SizedBox(width: 12),
-                      _PromoArt(asset: slide.art),
+                      ExcludeSemantics(
+                        child: _PromoArt(asset: slide.art),
+                      ),
                     ],
                   ),
                 ),
                 Positioned(
                   left: 18,
                   bottom: 12,
-                  child: AnimatedSmoothIndicator(
+                  child: ExcludeSemantics(
+                    child: AnimatedSmoothIndicator(
                     activeIndex: activeIndex,
                     count: dotCount,
                     effect: WormEffect(
@@ -238,11 +254,13 @@ class _PromoCard extends StatelessWidget {
                       activeDotColor: AppColors.accent,
                       dotColor: Colors.white.withValues(alpha: 0.5),
                     ),
+                    ),
                   ),
                 ),
               ],
             ),
           ),
+        ),
         ),
       ),
     );

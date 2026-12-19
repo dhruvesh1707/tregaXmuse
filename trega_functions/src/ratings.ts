@@ -2,7 +2,7 @@ import * as admin from "firebase-admin";
 import { HttpsError } from "firebase-functions/v2/https";
 import { assertDocId, assertOptionalText } from "./validate";
 import { NotificationType } from "./notify";
-import { readFeatureFlags } from "./safety";
+import { readFeatureFlags, recomputeSellerRankScores } from "./safety";
 
 /**
  * Post-delivery ratings. One rating per side per order, enforced by
@@ -77,6 +77,9 @@ export async function submitRatingHandler(
   }
   const orderRef = db.collection("orders").doc(orderId);
   const ratingRef = db.collection("ratings").doc(`${orderId}_${uid}`);
+  // Set inside the transaction when the ratee is the seller, so
+  // their listings can be re-ranked after the aggregates move.
+  let sellerRateeUid = "";
 
   await db.runTransaction(async (tx) => {
     // All reads before all writes.
@@ -106,6 +109,7 @@ export async function submitRatingHandler(
       );
     }
     const rateeUid = (isBuyer ? order.sellerId : order.buyerId) as string;
+    if (isBuyer) sellerRateeUid = rateeUid;
     const rateeRef = db.collection("users").doc(rateeUid);
     const rateeSnap = await tx.get(rateeRef);
 
@@ -143,6 +147,10 @@ export async function submitRatingHandler(
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
   });
+
+  // The seller rating term of the rank score just changed;
+  // refresh the seller's live listings (bounded, best-effort).
+  if (sellerRateeUid) await recomputeSellerRankScores(sellerRateeUid);
 
   return { ratingId: ratingRef.id };
 }
@@ -207,5 +215,8 @@ export async function hideRatingHandler(
     });
   }
   await batch.commit();
+  // Aggregates moved with the visibility toggle; re-rank the
+  // ratee's live listings the same way submitRating does.
+  if (rateeUid) await recomputeSellerRankScores(rateeUid);
   return { ratingId, hidden };
 }

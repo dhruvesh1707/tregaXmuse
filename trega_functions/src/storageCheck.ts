@@ -9,7 +9,7 @@ import * as logger from "firebase-functions/logger";
  * `contentType` is client-supplied metadata, so a tampered client can
  * claim `image/jpeg` while uploading arbitrary bytes. This
  * `onObjectFinalized` trigger reads the first 32 bytes of every new
- * object under `listingMedia/` and `avatars/` and DELETES anything
+ * object under `listingMedia/`, `avatars/` and `supportMedia/` and DELETES anything
  * whose magic bytes aren't a real image (JPEG, PNG, WebP, GIF,
  * HEIC/HEIF, AVIF). Listing videos are accepted under `listingMedia/`
  * only, and only with a real MP4 or QuickTime ftyp brand; avatars
@@ -23,7 +23,7 @@ import * as logger from "firebase-functions/logger";
  * hole for good.
  */
 
-const PREFIXES = ["listingMedia/", "avatars/"];
+const PREFIXES = ["listingMedia/", "avatars/", "supportMedia/"];
 
 /** Returns the image kind from magic bytes, or null if not an image. */
 function sniff(head: Buffer): string | null {

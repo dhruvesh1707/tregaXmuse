@@ -86,6 +86,14 @@ class _NotificationsScreenState
         return PhosphorIconsRegular.truck;
       case 'out_for_delivery':
         return PhosphorIconsRegular.truck;
+      case 'support_reply':
+        return PhosphorIconsRegular.headset;
+      case 'referral_reward_ready':
+        return PhosphorIconsRegular.wallet;
+      case 'referral_payout_paid':
+        return PhosphorIconsRegular.checkCircle;
+      case 'referral_payout_rejected':
+        return PhosphorIconsRegular.xCircle;
       default:
         return PhosphorIconsRegular.bell;
     }
@@ -120,6 +128,14 @@ class _NotificationsScreenState
         return 'Out for delivery';
       case 'listing_review':
         return 'Listing review';
+      case 'support_reply':
+        return 'Support reply';
+      case 'referral_reward_ready':
+        return 'Referral reward';
+      case 'referral_payout_paid':
+        return 'Referral paid';
+      case 'referral_payout_rejected':
+        return 'Referral update';
       default:
         return null;
     }
@@ -250,15 +266,35 @@ class _NotificationsScreenState
                                   _iconForType(n.type),
                                   color: AppColors.primary,),
                             ),
-                            title: Text(
-                              n.title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontWeight: n.read
-                                    ? FontWeight.w400
-                                    : FontWeight.w700,
-                              ),
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    n.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontWeight: n.read
+                                          ? FontWeight.w400
+                                          : FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                                if (!n.read) ...[
+                                  const SizedBox(width: 8),
+                                  Semantics(
+                                    label: 'Unread',
+                                    child: Container(
+                                      width: 10,
+                                      height: 10,
+                                      decoration: const BoxDecoration(
+                                        color: AppColors.primary,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
                             subtitle: Text(
                               '${_labelForType(n.type) == null ? '' : '${_labelForType(n.type)} · '}${n.body}${time.isEmpty ? '' : '\n$time'}',

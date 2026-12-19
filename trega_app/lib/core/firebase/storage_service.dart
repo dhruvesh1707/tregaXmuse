@@ -17,6 +17,9 @@ import 'package:image_picker/image_picker.dart';
 /// - `disputeEvidence/{orderId}/{timestamp}_{index}.jpg`, delivery-report
 ///   evidence photos, readable only by the order's buyer, seller and
 ///   admins.
+/// - `supportMedia/{ticketId}/{timestamp}.jpg`, support ticket
+///   photos, readable only by the ticket owner and admins. Support
+///   photos may come from the gallery; they are not listing photos.
 ///
 /// The legacy REST media upload in `core/api/` is DEPRECATED.
 class StorageService {
@@ -138,6 +141,22 @@ class StorageService {
       urls.addAll(chunk);
     }
     return urls;
+  }
+
+  /// Uploads one support ticket photo and returns its download
+  /// URL. The ticket must already exist (the storage rule checks
+  /// ownership through it), so callers create the ticket first,
+  /// upload, then send the URL with `replySupportTicket`. No
+  /// cache header: support media is access-controlled.
+  Future<String> uploadSupportPhoto(String ticketId, XFile image) async {
+    final file = File(image.path);
+    final ref = _storage.ref().child(
+        'supportMedia/$ticketId/${DateTime.now().millisecondsSinceEpoch}.jpg',);
+    await ref.putFile(
+      file,
+      SettableMetadata(contentType: 'image/jpeg'),
+    );
+    return ref.getDownloadURL();
   }
 
   /// Uploads one evidence photo and returns its download URL.

@@ -26,6 +26,9 @@ import '../../orders/screens/orders_screen.dart';
 import '../../wishlist/screens/wishlist_screen.dart';
 import '../widgets/seller_onboarding_checklist.dart';
 import 'help_screen.dart';
+import 'referral_screen.dart';
+import '../../support/screens/support_tickets_screen.dart';
+import '../../../core/models/support_ticket.dart';
 import 'legal/legal_page_screen.dart';
 import 'kyc_screen.dart';
 import 'my_listings_screen.dart';
@@ -326,6 +329,42 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           onTap: () => Navigator.of(context)
                               .pushNamed(HelpScreen.routeName),
                         ),
+                        // Support tickets, with the unread reply
+                        // count. The stream is the same one the
+                        // tickets list reads.
+                        StreamBuilder<List<SupportTicket>>(
+                          stream: service.watchMySupportTickets(uid),
+                          builder: (context, ticketSnap) {
+                            final unread = (ticketSnap.data ??
+                                    const <SupportTicket>[])
+                                .where((t) => t.unreadForUser)
+                                .length;
+                            return _MenuTile(
+                              index: 14,
+                              icon: PhosphorIconsRegular.headset,
+                              title: 'My support tickets',
+                              subtitle: unread > 0
+                                  ? '$unread unread ${unread == 1 ? 'reply' : 'replies'}'
+                                  : 'Replies from the Trega team',
+                              badgeCount: unread,
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      const SupportTicketsScreen(),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                        _MenuTile(
+                          index: 15,
+                          icon: PhosphorIconsRegular.wallet,
+                          title: 'Refer and earn',
+                          subtitle:
+                              'Rs 100 on UPI for each friend, up to 10',
+                          onTap: () => Navigator.of(context)
+                              .pushNamed(ReferralScreen.routeName),
+                        ),
                         _MenuTile(
                             index: 13,
                           icon: PhosphorIconsRegular.shieldCheck,
@@ -535,12 +574,17 @@ class _MenuTile extends StatelessWidget {
   final VoidCallback? onTap;
   final int index;
 
+  /// Unread count badge on the trailing edge (support replies).
+  /// Zero hides it. The count is spoken, not colour-only.
+  final int badgeCount;
+
   const _MenuTile({
     required this.icon,
     required this.title,
     this.subtitle,
     this.onTap,
     this.index = 0,
+    this.badgeCount = 0,
   });
 
   @override
@@ -567,8 +611,35 @@ class _MenuTile extends StatelessWidget {
           ),
           title: Text(title),
           subtitle: subtitle == null ? null : Text(subtitle!),
-          trailing: const Icon(PhosphorIconsRegular.caretRight,
-              color: AppColors.textSecondary,),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (badgeCount > 0) ...[
+                Semantics(
+                  label: '$badgeCount unread',
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: AppColors.primary,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      badgeCount > 99 ? '99+' : '$badgeCount',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              const Icon(PhosphorIconsRegular.caretRight,
+                  color: AppColors.textSecondary),
+            ],
+          ),
           onTap: onTap,
         ),
       );

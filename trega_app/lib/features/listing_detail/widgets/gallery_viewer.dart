@@ -125,9 +125,14 @@ class _GalleryViewerState extends State<GalleryViewer> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         iconTheme: const IconThemeData(color: Colors.white),
-        title: Text(
-          count == 0 ? '' : '${_index + 1} / $count',
-          style: const TextStyle(color: Colors.white, fontSize: 14),
+        title: Semantics(
+          label: count == 0
+              ? ''
+              : 'Item ${_index + 1} of $count',
+          child: Text(
+            count == 0 ? '' : '${_index + 1} / $count',
+            style: const TextStyle(color: Colors.white, fontSize: 14),
+          ),
         ),
         centerTitle: true,
       ),

@@ -39,13 +39,17 @@ const _homeHeaderGradient = LinearGradient(
   colors: [AppColors.espresso, AppColors.espressoLight],
 );
 
-/// How far the promo cards overlap the header: exactly half the
-/// 168-tall promo card. The header container extends down by this
-/// amount below the category rail, and the carousel is Positioned
-/// over the seam inside the same Stack sliver, so each card sits half
-/// on the espresso header and half on the cream body. The header stays
-/// one surface, the same gradient container, only taller.
-const _promoCardOverlap = 84.0;
+/// How far the promo cards overlap the header: exactly half
+/// the promo card height, which grows with the text scale
+/// (see promoCarouselHeight). The header container extends
+/// down by this amount below the category rail, and the
+/// carousel is Positioned over the seam inside the same
+/// Stack sliver, so each card sits half on the espresso
+/// header and half on the cream body at every text size.
+/// The header stays one surface, the same gradient
+/// container, only taller.
+double _promoCardOverlap(BuildContext context) =>
+    (promoCarouselHeight(context) - 12) / 2;
 
 /// Main marketplace feed: search entry, "Explore by Passion" categories,
 /// and the live listing feed.
@@ -75,6 +79,10 @@ class HomeScreen extends ConsumerWidget {
     final categoriesAsync = ref.watch(categoriesProvider);
     final unread = ref.watch(unreadNotificationsProvider).valueOrNull ?? 0;
     final feedFilter = ref.watch(feedFilterProvider);
+    final feedSort = ref.watch(feedSortProvider);
+    // Filtered and sorted in a derived provider, so the sort
+    // runs only when the feed, filter, or sort changes.
+    final feedListings = ref.watch(homeFeedListingsProvider);
     final recentlyViewed =
         ref.watch(recentlyViewedProvider).valueOrNull ?? const <Listing>[];
 
@@ -95,7 +103,9 @@ class HomeScreen extends ConsumerWidget {
         // real listing and open it for the offer-button step.
         var listings = const <Listing>[];
         for (var i = 0; i < 10; i++) {
-          listings = ref.read(liveListingsProvider).valueOrNull ?? const [];
+          listings =
+              ref.read(liveListingsProvider).valueOrNull?.listings ??
+                  const [];
           if (listings.isNotEmpty) break;
           await Future<void>.delayed(const Duration(milliseconds: 250));
         }
@@ -154,7 +164,20 @@ class HomeScreen extends ConsumerWidget {
                 ref.refresh(categoriesProvider.future),
               ]);
             },
-            childBuilder: (context, physics) => CustomScrollView(
+            childBuilder: (context, physics) =>
+                NotificationListener<ScrollNotification>(
+              // Pagination: near the bottom, pull the next
+              // cursor page. The notifier no-ops while a page
+              // is loading or the feed is exhausted.
+              onNotification: (notification) {
+                final metrics = notification.metrics;
+                if (metrics.axis == Axis.vertical &&
+                    metrics.pixels >= metrics.maxScrollExtent - 600) {
+                  ref.read(liveListingsProvider.notifier).loadMore();
+                }
+                return false;
+              },
+              child: CustomScrollView(
               physics: physics,
               slivers: [
                 SliverAppBar(
@@ -169,15 +192,23 @@ class HomeScreen extends ConsumerWidget {
                   foregroundColor: Colors.white,
                   surfaceTintColor: Colors.transparent,
                   iconTheme: const IconThemeData(color: Colors.white),
-                  title: Image.asset('assets/logo/trega_logo_light.png', height: 28),
+                  title: Image.asset(
+                    'assets/logo/trega_logo_light.png',
+                    height: 28,
+                    semanticLabel: 'Trega',
+                  ),
                   actions: [
                     IconButton(
                       key: TourKeys.search,
                       icon: const Icon(PhosphorIconsRegular.magnifyingGlass),
+                      tooltip: 'Search',
                       onPressed: () => Navigator.of(context)
                           .pushNamed(SearchScreen.routeName),
                     ),
                     IconButton(
+                      tooltip: unread > 0
+                          ? 'Notifications, $unread unread'
+                          : 'Notifications',
                       icon: unread > 0
                           ? Badge(
                               label: Text(unread > 99 ? '99+' : '$unread'),
@@ -250,8 +281,9 @@ class HomeScreen extends ConsumerWidget {
                                       // cards can sit half on it. Same
                                       // gradient container, same glow,
                                       // one surface, only taller.
-                                      const SizedBox(
-                                          height: _promoCardOverlap),
+                                      SizedBox(
+                                          height:
+                                              _promoCardOverlap(context)),
                                     ],
                                   ),
                                 ],
@@ -260,7 +292,8 @@ class HomeScreen extends ConsumerWidget {
                             // Room for the card's lower half, the
                             // carousel's 12px shadow room, and the 4px
                             // gap below it.
-                            SizedBox(height: _promoCardOverlap + 16),
+                            SizedBox(
+                                height: _promoCardOverlap(context) + 16),
                           ],
                         ),
                       ),
@@ -292,7 +325,9 @@ class HomeScreen extends ConsumerWidget {
                   child: SectionHeader(
                     title: feedFilter.isActive
                         ? 'Filtered listings'
-                        : 'Fresh listings',
+                        : (feedSort == FeedSort.recommended
+                            ? 'Recommended for you'
+                            : 'Fresh listings'),
                     actionLabel: 'See all',
                     onAction: () => Navigator.of(context)
                         .pushNamed(SearchScreen.routeName),
@@ -305,17 +340,20 @@ class HomeScreen extends ConsumerWidget {
                   child: ListingFilterBar(
                     filter: feedFilter,
                     cities: feedCities(
-                      listingsAsync.valueOrNull ?? const <Listing>[],
+                      listingsAsync.valueOrNull?.listings ??
+                          const <Listing>[],
                     ),
+                    sort: feedSort,
+                    onSortChanged: (sort) =>
+                        ref.read(feedSortProvider.notifier).state = sort,
                     onChanged: (f) =>
                         ref.read(feedFilterProvider.notifier).state = f,
                   ),
                 ),
                 listingsAsync.when(
-                  data: (listings) {
-                    final filtered =
-                        applyFeedFilter(listings, feedFilter);
-                    if (listings.isEmpty) {
+                  data: (feed) {
+                    final filtered = feedListings ?? const <Listing>[];
+                    if (feed.listings.isEmpty) {
                       return const SliverToBoxAdapter(
                         child: EmptyState(
                           icon: PhosphorIconsRegular.package,
@@ -339,20 +377,31 @@ class HomeScreen extends ConsumerWidget {
                         ),
                       );
                     }
-                    return _ListingGrid(
-                      listings: filtered,
-                      firstCardKey: TourKeys.firstCard,
+                    return SliverMainAxisGroup(
+                      slivers: [
+                        _ListingGrid(
+                          listings: filtered,
+                          firstCardKey: TourKeys.firstCard,
+                        ),
+                        SliverToBoxAdapter(
+                          child: _FeedFooter(
+                            feed: feed,
+                            onLoadMore: () => ref
+                                .read(liveListingsProvider.notifier)
+                                .loadMore(),
+                          ),
+                        ),
+                      ],
                     );
                   },
                   loading: () => SliverPadding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     sliver: SliverGrid(
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                         crossAxisCount: 2,
                         mainAxisSpacing: 12,
                         crossAxisSpacing: 12,
-                        childAspectRatio: 0.68,
+                        childAspectRatio: _cardAspectRatio(context),
                       ),
                       delegate: SliverChildBuilderDelegate(
                         (context, i) => const ProductCardSkeleton(),
@@ -370,6 +419,7 @@ class HomeScreen extends ConsumerWidget {
                 ),
                 const SliverToBoxAdapter(child: SizedBox(height: 120)),
               ],
+              ),
             ),
           ),
           Positioned(
@@ -517,8 +567,12 @@ class _CategoryRail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final categories = categoriesAsync.valueOrNull ?? const <Category>[];
+    // Rail height follows the text scale so two-line category
+    // names never clip at large accessibility text sizes.
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final railHeight = (120 * textScale.clamp(1.0, 1.6)).toDouble();
     return SizedBox(
-      height: 120,
+      height: railHeight,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -528,7 +582,10 @@ class _CategoryRail extends StatelessWidget {
           final category = categories[i];
           return Entrance(
             index: i,
-            child: InkWell(
+            child: Semantics(
+              button: true,
+              label: 'Browse ${category.name}',
+              child: InkWell(
               borderRadius: BorderRadius.circular(24),
               onTap: () => Navigator.of(context).pushNamed(
                 CategoryScreen.routeName,
@@ -560,6 +617,7 @@ class _CategoryRail extends StatelessWidget {
                 ),
               ),
             ),
+              ),
           );
         },
       ),
@@ -591,6 +649,7 @@ class _CategoryTile extends StatelessWidget {
           width: 72,
           height: 72,
           fit: BoxFit.cover,
+          excludeFromSemantics: true,
           errorBuilder: (_, __, ___) =>
               _CategoryIconTile(category: category),
         ),
@@ -638,11 +697,11 @@ class _ListingGrid extends StatelessWidget {
     return SliverPadding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       sliver: SliverGrid(
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: 2,
           mainAxisSpacing: 12,
           crossAxisSpacing: 12,
-          childAspectRatio: 0.68,
+          childAspectRatio: _cardAspectRatio(context),
         ),
         delegate: SliverChildBuilderDelegate(
           (context, i) {
@@ -670,6 +729,93 @@ class _ListingGrid extends StatelessWidget {
           },
           childCount: listings.length,
         ),
+      ),
+    );
+  }
+}
+
+/// Card aspect ratio that grows taller as text scales up, so
+/// card text never clips at large accessibility text sizes.
+/// The photo keeps its square; the extra height goes to the
+/// title, price, and meta lines.
+double _cardAspectRatio(BuildContext context) {
+  final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+  return 0.68 / textScale.clamp(1.0, 1.8);
+}
+
+/// Feed footer: load-more spinner, a rendered retry on
+/// failure, a manual load button, or the end-of-feed note.
+/// Filters and sorts apply over loaded pages, so loading
+/// more also widens what a filter can match.
+class _FeedFooter extends StatelessWidget {
+  final FeedPageState feed;
+  final VoidCallback onLoadMore;
+
+  const _FeedFooter({required this.feed, required this.onLoadMore});
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    if (feed.loadingMore) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 20),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [CircularProgressIndicator()],
+        ),
+      );
+    }
+    if (feed.loadMoreError != null) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+        child: Column(
+          children: [
+            Text(
+              'Could not load more listings. Check your '
+              'connection and try again.',
+              textAlign: TextAlign.center,
+              style: textTheme.bodyMedium?.copyWith(
+                color: AppColors.error,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextButton(
+              onPressed: onLoadMore,
+              child: const Text('Try again'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (feed.hasMore) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            TextButton(
+              onPressed: onLoadMore,
+              child: const Text('Load more listings'),
+            ),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: Text(
+              'You have seen every live listing.',
+              textAlign: TextAlign.center,
+              style: textTheme.bodySmall?.copyWith(
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

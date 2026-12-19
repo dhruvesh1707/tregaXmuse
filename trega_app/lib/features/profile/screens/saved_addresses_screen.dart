@@ -310,6 +310,7 @@ class SavedAddressesScreen extends ConsumerWidget {
                         trailing: IconButton(
                           icon: const Icon(PhosphorIconsRegular.trash,
                               color: AppColors.error,),
+                          tooltip: 'Delete address',
                           onPressed: () =>
                               _deleteAddress(context, ref, uid, a),
                         ),

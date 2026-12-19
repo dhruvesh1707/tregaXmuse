@@ -30,17 +30,30 @@ class SectionHeader extends StatelessWidget {
           Text(title, style: Theme.of(context).textTheme.titleLarge),
           const Spacer(),
           if (actionLabel != null)
-            GestureDetector(
-              onTap: onAction,
-              behavior: HitTestBehavior.opaque,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Text(
-                  actionLabel!,
-                  style: const TextStyle(
-                    color: AppColors.accentDeep,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 13,
+            Semantics(
+              button: true,
+              label: '$actionLabel, $title',
+              child: GestureDetector(
+                onTap: onAction,
+                behavior: HitTestBehavior.opaque,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        vertical: 12, horizontal: 8),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          actionLabel!,
+                          style: const TextStyle(
+                            color: AppColors.accentDeep,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),

@@ -84,6 +84,7 @@ import {
   SHIPROCKET_BASE,
 } from "./config";
 import { queueNotification, NotificationType } from "./notify";
+import { queueOrderStatusDelta } from "./metrics";
 import {
   appendStatusHistory,
   assertForwardTransition,
@@ -950,6 +951,29 @@ export async function onOrderPaidHandler(
   after: Record<string, unknown> | undefined
 ): Promise<void> {
   if (!after) return;
+  // Metrics: this trigger fires on every order update, so it is
+  // the single place ordersByStatus diffs are counted (courier,
+  // admin, sweep and cancellation transitions alike). Order
+  // creation is counted in acceptBid, since update triggers never
+  // fire for creates. Best-effort: a metrics failure must never
+  // break shipment handling, and recomputeMetrics is the backstop.
+  if (before?.status !== after.status) {
+    try {
+      const metricsDb = admin.firestore();
+      const metricsBatch = metricsDb.batch();
+      queueOrderStatusDelta(
+        metricsBatch,
+        before?.status as string | undefined,
+        after.status as string | undefined
+      );
+      await metricsBatch.commit();
+    } catch (e) {
+      logger.warn("onOrderPaid: order status metrics failed", {
+        orderId,
+        error: String(e),
+      });
+    }
+  }
   if (before?.paymentStatus === "SUCCESS") return;
   if (after.paymentStatus !== "SUCCESS") return;
   // A late payment on a cancelled order is recorded for manual

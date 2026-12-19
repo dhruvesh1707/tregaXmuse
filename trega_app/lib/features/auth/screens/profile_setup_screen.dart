@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/referral/referral_attribution.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_gradients.dart';
 import '../../../core/widgets/trega_scaffold.dart';
@@ -25,9 +26,32 @@ class ProfileSetupScreen extends ConsumerStatefulWidget {
 class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
   final _nameController = TextEditingController();
   final _emailController = TextEditingController();
+  final _referralController = TextEditingController();
 
   bool _saving = false;
   String? _error;
+
+  /// Referral outcome, rendered under the code field. A failed
+  /// code never blocks signup: [_referralFailed] reveals a
+  /// continue-without-referral button.
+  String? _referralMessage;
+  bool _referralFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _prefillStashedCode();
+  }
+
+  /// A code from a shared link (stashed at deep-link time)
+  /// prefills the field, so the invitee only confirms.
+  Future<void> _prefillStashedCode() async {
+    final code = await ReferralCodeStore.read();
+    if (!mounted || code == null) return;
+    if (_referralController.text.isEmpty) {
+      setState(() => _referralController.text = code);
+    }
+  }
 
   static final _emailPattern =
       RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$');
@@ -36,6 +60,7 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
   void dispose() {
     _nameController.dispose();
     _emailController.dispose();
+    _referralController.dispose();
     super.dispose();
   }
 
@@ -62,11 +87,33 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
     setState(() {
       _saving = true;
       _error = null;
+      _referralMessage = null;
+      _referralFailed = false;
     });
     try {
       await ref
           .read(firestoreServiceProvider)
           .updateProfile(uid, name: name, email: email);
+      if (!mounted) return;
+      // Referral attribution runs after the profile save and
+      // never blocks it: an invalid code renders its reason
+      // and offers continue-without-referral.
+      final code = _referralController.text.trim();
+      if (code.isNotEmpty) {
+        final result = await attemptReferralAttribution(
+          ref.read(functionsServiceProvider),
+          code,
+        );
+        if (!mounted) return;
+        if (!result.applied) {
+          setState(() {
+            _saving = false;
+            _referralFailed = true;
+            _referralMessage = result.message;
+          });
+          return;
+        }
+      }
       if (!mounted) return;
       // Profile done, home becomes the root of the stack.
       Navigator.of(context).pushNamedAndRemoveUntil(
@@ -80,6 +127,15 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
         _error = _friendlySaveError(e);
       });
     }
+  }
+
+  /// Leaves setup after a referral refusal. The profile is
+  /// already saved; only the code was rejected.
+  void _continueWithoutReferral() {
+    Navigator.of(context).pushNamedAndRemoveUntil(
+      HomeScreen.routeName,
+      (route) => false,
+    );
   }
 
   /// Surfaces the real failure reason instead of a generic message, so a
@@ -148,12 +204,16 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
               ),
             ),
             Expanded(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.all(24),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Image.asset('assets/logo/trega_logo.png', width: 120),
+                    Image.asset(
+                      'assets/logo/trega_logo.png',
+                      width: 120,
+                      semanticLabel: 'Trega logo',
+                    ),
                     const SizedBox(height: 24),
                     Container(
                       padding: const EdgeInsets.all(20),
@@ -182,6 +242,44 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                               hintText: 'you@example.com',
                             ),
                           ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _referralController,
+                            textCapitalization:
+                                TextCapitalization.characters,
+                            autocorrect: false,
+                            decoration: const InputDecoration(
+                              labelText: 'Referral code (optional)',
+                              hintText: 'A friend invited you? Add '
+                                  'their code',
+                              helperText: 'You and your friend each '
+                                  'get Rs 100 on UPI after your '
+                                  'first completed order of '
+                                  'Rs 500 or more.',
+                              helperMaxLines: 3,
+                            ),
+                          ),
+                          if (_referralMessage != null) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.surface,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: AppColors.error
+                                      .withValues(alpha: 0.35),
+                                ),
+                              ),
+                              child: Text(
+                                _referralMessage!,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodyMedium
+                                    ?.copyWith(color: AppColors.error),
+                              ),
+                            ),
+                          ],
                           if (_error != null) ...[
                             const SizedBox(height: 12),
                             Text(
@@ -196,15 +294,25 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                           // Keep the button mounted while saving (label swaps and it
                           // disables) so the layout doesn't jump.
                           TregaButton(
-                            label: _saving ? 'Saving…' : 'Continue',
+                            label: _saving ? 'Saving...' : 'Continue',
                             onPressed: _saving ? null : _save,
                           ),
+                          if (_referralFailed) ...[
+                            const SizedBox(height: 10),
+                            TregaButton(
+                              label: 'Continue without referral',
+                              secondary: true,
+                              onPressed:
+                                  _saving ? null : _continueWithoutReferral,
+                            ),
+                          ],
                         ],
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(height: 24),
                     Text(
-                      'You can update these later from Profile → Settings.',
+                      'You can update these later from Profile, '
+                      'under Settings.',
                       textAlign: TextAlign.center,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),

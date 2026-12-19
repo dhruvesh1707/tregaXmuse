@@ -9,6 +9,7 @@ import {
   supportWindowDeadlineMs,
   supportWindowStartMs,
 } from "./orderHistory";
+import { queueMetrics, txMetrics } from "./metrics";
 
 /**
  * Post-delivery support: the 72-hour dispute window and seller payout
@@ -208,6 +209,19 @@ export async function fileDisputeHandler(
       status: "open",
       filedAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+    // Metrics: the new report counts as filed and open. Holding
+    // an eligible settlement also removes its payout from the
+    // pending-payout total until resolution.
+    txMetrics(tx, {
+      disputesTotal: admin.firestore.FieldValue.increment(1),
+      disputesOpen: admin.firestore.FieldValue.increment(1),
+      ...(settlementStatus === "eligible"
+        ? {
+            settlementsPendingTotal:
+              admin.firestore.FieldValue.increment(-sellerPayoutOf(fresh)),
+          }
+        : {}),
+    });
     tx.update(orderRef, {
       disputeStatus: "open",
       ...(holdSettlement ? { settlementStatus: "held" } : {}),
@@ -313,6 +327,20 @@ export async function resolveDisputeHandler(
   const settlementPaid = order.settlementStatus === "paid";
 
   const batch = db.batch();
+  // Metrics: the report closes. A seller-favour resolution flips
+  // the held settlement to eligible, so its payout joins the
+  // pending-payout total. A buyer-favour resolution cancels the
+  // settlement, which was never counted while held. An already
+  // paid settlement changes nothing.
+  queueMetrics(batch, {
+    disputesOpen: admin.firestore.FieldValue.increment(-1),
+    ...(!settlementPaid && !buyerFavor
+      ? {
+          settlementsPendingTotal:
+            admin.firestore.FieldValue.increment(sellerPayoutOf(order)),
+        }
+      : {}),
+  });
   batch.update(disputeRef, {
     status: buyerFavor ? "resolved_buyer" : "resolved_seller",
     resolutionNote: note,
@@ -415,6 +443,19 @@ export async function markSettlementPaidHandler(
   }
 
   const batch = db.batch();
+  // Metrics: the payout moves from pending to paid. The legacy
+  // path (no settlementStatus) was never counted as pending, so
+  // it only joins the paid total.
+  queueMetrics(batch, {
+    settlementsPaidTotal:
+      admin.firestore.FieldValue.increment(sellerPayoutOf(order)),
+    ...(settlementStatus === "eligible"
+      ? {
+          settlementsPendingTotal:
+            admin.firestore.FieldValue.increment(-sellerPayoutOf(order)),
+        }
+      : {}),
+  });
   batch.update(orderRef, {
     settlementStatus: "paid",
     settlementPaidAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -474,6 +515,7 @@ export async function releaseSettlementsHandler(): Promise<{
     .limit(200)
     .get();
   let released = 0;
+  let releasedPayoutTotal = 0;
   let autoConfirmed = 0;
   let supportEndingNotified = 0;
   let writes = 0;
@@ -619,6 +661,7 @@ export async function releaseSettlementsHandler(): Promise<{
       });
       writes++;
       released++;
+      releasedPayoutTotal += sellerPayoutOf(o);
     }
 
     if (history.length > 0) {
@@ -709,6 +752,15 @@ export async function releaseSettlementsHandler(): Promise<{
       writes += 3;
       autoConfirmed++;
     }
+  }
+  // Metrics: every payout released in this run joins the
+  // pending-payout total in one increment.
+  if (releasedPayoutTotal > 0) {
+    queueMetrics(batch, {
+      settlementsPendingTotal:
+        admin.firestore.FieldValue.increment(releasedPayoutTotal),
+    });
+    writes++;
   }
   if (writes > 0) await batch.commit();
   return { released, autoConfirmed, supportEndingNotified };

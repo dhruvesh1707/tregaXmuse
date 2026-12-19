@@ -8,6 +8,8 @@ import 'package:pinput/pinput.dart';
 
 import '../../../core/firebase/auth_service.dart';
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/referral/referral_attribution.dart';
+import '../../../core/widgets/trega_toast.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_gradients.dart';
 import '../../../core/theme/app_shadows.dart';
@@ -227,8 +229,29 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
 
   /// New users (and returning users who never finished setup) complete
   /// their profile; everyone else goes straight home.
-  void _routeAfterSignIn(String name, bool isNewUser) {
+  ///
+  /// A returning user with a stashed referral code (from a
+  /// shared link opened while signed out) gets one attribution
+  /// attempt here, with the outcome shown as a toast. New users
+  /// attribute on the setup screen, where the code field is
+  /// prefilled. Attribution never blocks sign-in.
+  Future<void> _routeAfterSignIn(String name, bool isNewUser) async {
     if (!mounted) return;
+    if (!isNewUser && name.trim().isNotEmpty) {
+      final result = await attemptStashedReferral(
+        ref.read(functionsServiceProvider),
+      );
+      if (!mounted) return;
+      if (result != null) {
+        await showTregaToast(
+          context,
+          result.message,
+          title: result.applied ? 'Referral applied' : 'Referral code',
+          kind: result.applied ? TregaToastKind.success : TregaToastKind.info,
+        );
+        if (!mounted) return;
+      }
+    }
     if (isNewUser || name.trim().isEmpty) {
       // Clear the auth stack, there's no going back to the OTP screen
       // once the number is verified.

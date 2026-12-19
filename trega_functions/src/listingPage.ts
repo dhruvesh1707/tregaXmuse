@@ -376,6 +376,48 @@ export function renderNotFoundPage(): string {
 </html>`;
 }
 
+/** Pure renderer: referral invite landing page for /r/{code}.
+ * The reward condition is stated plainly, with no time promise:
+ * payouts happen after admin verification. */
+export function renderReferralPage(code: string, valid: boolean): string {
+  const url = `${SITE_BASE_URL}/r/${encodeURIComponent(code)}`;
+  const body = valid
+    ? `<div class="card"><div class="body">
+  <h1>Get Rs 100 on UPI when your friend completes their first order</h1>
+  <p class="desc">A friend invited you to Trega, the marketplace for pre-owned gear. Sign up with this invite and complete your first order of Rs 500 or more. Once the order is delivered and the support window closes, you and your friend each get Rs 100 on UPI. Rewards are paid after admin verification.</p>
+  <p class="trust">Your invite code is <strong>${esc(code)}</strong>. Open the app with the button below and the code is applied at signup. You can also enter it by hand in the app during your first 7 days.</p>
+  </div></div>
+  <a class="cta" href="trega://referral/${encodeURIComponent(code)}">Open the Trega app<small>Code ${esc(code)} applied at signup</small></a>
+  <a class="play" href="${PLAY_URL}">Get Trega on Google Play</a>`
+    : `<div class="error">
+    <p style="font-size:19px;font-weight:700;margin-bottom:8px">This invite link is not valid</p>
+    <p>The code may have been typed wrong. Ask your friend to share the invite again from the Trega app.</p>
+  </div>
+  <a class="cta" href="trega://">Open the Trega app<small>Browse live pre-owned listings</small></a>
+  <a class="play" href="${PLAY_URL}">Get Trega on Google Play</a>`;
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>You are invited to Trega | Rs 100 referral reward</title>
+<meta name="description" content="Join Trega with a friend's invite. Complete your first order of Rs 500 or more and you both get Rs 100 on UPI after delivery and the support window.">
+<link rel="canonical" href="${url}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="You are invited to Trega">
+<meta property="og:description" content="Complete your first order and you and your friend each get Rs 100 on UPI.">
+<meta property="og:url" content="${url}">
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<header><a class="logo" href="${SITE_BASE_URL}/">trega<span class="dot">.</span></a></header>
+<main>
+${body}
+</main>
+</body>
+</html>`;
+}
+
 /** Pure builder: listings sitemap XML (trega.in URLs only). */
 export function buildListingsSitemap(items: ListingView[]): string {
   const rows = items.map((vm) => {
@@ -420,10 +462,41 @@ function listingIdFromRequest(req: MinimalRequest): string {
   return /^[A-Za-z0-9_-]{6,64}$/.test(id) ? id : "";
 }
 
+/** Referral code from a /r/{code} path, uppercased, or "" when the
+ * path is not a referral link. Checked before the listing id,
+ * whose last-segment fallback would otherwise swallow the code. */
+function referralCodeFromRequest(req: MinimalRequest): string {
+  const path = (req.path ?? req.url ?? "").split("?")[0];
+  const segments = path.split("/").filter(Boolean);
+  const rIdx = segments.indexOf("r");
+  if (rIdx < 0 || segments.length <= rIdx + 1) return "";
+  const code = segments[rIdx + 1].toUpperCase();
+  return /^[A-Z0-9]{8}$/.test(code) ? code : "";
+}
+
 export async function listingPageHandler(
   req: MinimalRequest,
   res: MinimalResponse
 ): Promise<void> {
+  const referralCode = referralCodeFromRequest(req);
+  if (referralCode) {
+    res.set("Content-Type", "text/html; charset=utf-8");
+    try {
+      const db = admin.firestore();
+      const snap = await db
+        .collection("referralCodes")
+        .doc(referralCode)
+        .get();
+      res.set("Cache-Control", "public, max-age=300");
+      res
+        .status(snap.exists ? 200 : 404)
+        .send(renderReferralPage(referralCode, snap.exists));
+    } catch (e) {
+      logger.error("listingPage referral failed", { referralCode, e });
+      res.status(500).send(renderReferralPage(referralCode, false));
+    }
+    return;
+  }
   const id = listingIdFromRequest(req);
   res.set("Content-Type", "text/html; charset=utf-8");
   if (!id) {

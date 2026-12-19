@@ -13,6 +13,9 @@ const NAV = [
   { to: '/users', label: 'Users', icon: '◉' },
   { to: '/orders', label: 'Orders', icon: '▣' },
   { to: '/bids', label: 'Bids & Offers', icon: '◈' },
+  { to: '/support', label: 'Support', icon: '✎' },
+  { to: '/referrals', label: 'Referrals', icon: '₹' },
+  { to: '/alerts', label: 'Ops Alerts', icon: '⚠' },
   { to: '/categories', label: 'Categories', icon: '▦' },
   { to: '/campaigns', label: 'Push Notifications', icon: '✉' },
   { to: '/settings', label: 'Settings', icon: '⚙' },
@@ -24,6 +27,9 @@ export default function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pendingCount, setPendingCount] = useState<number | null>(null);
   const [reportsCount, setReportsCount] = useState<number | null>(null);
+  const [supportCount, setSupportCount] = useState<number | null>(null);
+  const [alertsCount, setAlertsCount] = useState<number | null>(null);
+  const [referralsCount, setReferralsCount] = useState<number | null>(null);
 
   useEffect(() => {
     getCountFromServer(
@@ -34,6 +40,21 @@ export default function Layout() {
     getCountFromServer(collection(db, 'reports'))
       .then((s) => setReportsCount(s.data().count))
       .catch(() => setReportsCount(null));
+    getCountFromServer(
+      query(collection(db, 'supportTickets'), where('status', '==', 'open')),
+    )
+      .then((s) => setSupportCount(s.data().count))
+      .catch(() => setSupportCount(null));
+    getCountFromServer(
+      query(collection(db, 'adminAlerts'), where('status', '==', 'open')),
+    )
+      .then((s) => setAlertsCount(s.data().count))
+      .catch(() => setAlertsCount(null));
+    getCountFromServer(
+      query(collection(db, 'referralPayouts'), where('status', '==', 'ready')),
+    )
+      .then((s) => setReferralsCount(s.data().count))
+      .catch(() => setReferralsCount(null));
   }, []);
 
   const sidebar = (
@@ -79,6 +100,21 @@ export default function Layout() {
             {item.to === '/reports' && reportsCount !== null && reportsCount > 0 && (
               <span className="rounded-full bg-red-500 px-2 py-0.5 text-[11px] font-bold text-white">
                 {reportsCount}
+              </span>
+            )}
+            {item.to === '/support' && supportCount !== null && supportCount > 0 && (
+              <span className="rounded-full bg-red-500 px-2 py-0.5 text-[11px] font-bold text-white">
+                {supportCount}
+              </span>
+            )}
+            {item.to === '/alerts' && alertsCount !== null && alertsCount > 0 && (
+              <span className="rounded-full bg-red-500 px-2 py-0.5 text-[11px] font-bold text-white">
+                {alertsCount}
+              </span>
+            )}
+            {item.to === '/referrals' && referralsCount !== null && referralsCount > 0 && (
+              <span className="rounded-full bg-emerald-500 px-2 py-0.5 text-[11px] font-bold text-white">
+                {referralsCount}
               </span>
             )}
           </NavLink>

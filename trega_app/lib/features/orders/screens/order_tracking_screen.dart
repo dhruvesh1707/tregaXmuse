@@ -33,6 +33,8 @@ import '../../../core/widgets/trega_toast.dart';
 import '../../checkout/screens/checkout_screen.dart';
 import '../../home/providers/listing_providers.dart';
 import '../../profile/screens/help_screen.dart';
+import '../../support/screens/support_new_ticket_screen.dart';
+import '../../../core/models/support_ticket.dart';
 import 'dispute_screen.dart';
 
 /// Espresso header zone: the solid espresso gradient behind a plain
@@ -753,6 +755,23 @@ class _TrackingContentState extends ConsumerState<_TrackingContent> {
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 12),
+                // In-app ticket first: the team sees the order
+                // with the message and replies in the thread.
+                TregaButton(
+                  label: 'Get help with this order',
+                  expanded: false,
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => SupportNewTicketScreen(
+                        initialCategory: SupportCategories.order,
+                        orderId: order.id,
+                        initialSubject:
+                            'Help with order #${order.id.length > 6 ? order.id.substring(0, 6).toUpperCase() : order.id.toUpperCase()}',
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
                 TregaButton(
                   label: 'Help centre',
                   secondary: true,
@@ -760,12 +779,11 @@ class _TrackingContentState extends ConsumerState<_TrackingContent> {
                   onPressed: () => Navigator.of(context)
                       .pushNamed(HelpScreen.routeName),
                 ),
-                const SizedBox(height: 8),
-                TregaButton(
-                  label: 'Need help with this order?',
-                  secondary: true,
-                  expanded: false,
-                  onPressed: () => _emailOrderSupport(context, ref, order),
+                const SizedBox(height: 4),
+                TextButton(
+                  onPressed: () =>
+                      _emailOrderSupport(context, ref, order),
+                  child: const Text('Or email us about this order'),
                 ),
               ],
             ),

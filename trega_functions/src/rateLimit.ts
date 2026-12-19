@@ -65,6 +65,9 @@ const DEFAULT_RULES: Record<string, RateLimitRule> = {
   deliveryConfirm: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   savedSearches: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   listingEdit: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
+  // Commit 2 (2026-12-19): support tickets and referral actions.
+  support: { limit: 10, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
+  referrals: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
 };
 
 /**

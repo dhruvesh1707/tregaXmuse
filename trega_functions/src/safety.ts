@@ -74,6 +74,9 @@ export interface FeatureFlags {
   videoRequired: boolean;
   savedSearchAlerts: boolean;
   ratingsEnabled: boolean;
+  referralProgram: boolean;
+  /** Max Rs 100 rewards one referrer can earn (default 10). */
+  referralRewardCap: number;
 }
 
 /**
@@ -90,6 +93,8 @@ export async function readFeatureFlags(
     videoRequired: true,
     savedSearchAlerts: true,
     ratingsEnabled: true,
+    referralProgram: true,
+    referralRewardCap: 10,
   };
   try {
     const snap = await db.collection("config").doc("app").get();
@@ -108,6 +113,16 @@ export async function readFeatureFlags(
         typeof flags.ratingsEnabled === "boolean"
           ? flags.ratingsEnabled
           : defaults.ratingsEnabled,
+      referralProgram:
+        typeof flags.referralProgram === "boolean"
+          ? flags.referralProgram
+          : defaults.referralProgram,
+      referralRewardCap:
+        typeof flags.referralRewardCap === "number" &&
+        Number.isFinite(flags.referralRewardCap) &&
+        flags.referralRewardCap >= 0
+          ? Math.floor(flags.referralRewardCap)
+          : defaults.referralRewardCap,
     };
   } catch (e) {
     logger.warn("readFeatureFlags failed, using defaults", {
@@ -295,6 +310,195 @@ export async function recomputeCategoryStats(
   }
 }
 
+// ------------------------------------------------------- rank score ----
+
+/**
+ * Search relevance score, stored on the listing as rankScore (0 to
+ * 100) and used by the app's Recommended sort. Computed server-side
+ * at publish (runListingChecks), on price edit (editListingPrice),
+ * and for a seller's live listings when their rating changes
+ * (submitRating / hideRating via recomputeSellerRankScores). The
+ * view-velocity term uses viewCount at compute time; there is no
+ * per-view recompute, views would make ranking write-hot.
+ *
+ * Formula (contract, commit 2):
+ * - Recency, max 40: 40 * max(0, 1 - ageDays / 14), age from the
+ *   listing createdAt. A two-week-old listing scores 0 here.
+ * - Seller rating, max 20: ratingAvg / 5 * 20, and 0 when the
+ *   seller has no ratings yet.
+ * - Completeness, max 30: video 10, four or more photos 10, a
+ *   serial on file 5, GPS-verified pickup location 5.
+ * - Price sanity, max 10: price within 0.5x to 2x of the category
+ *   median scores 10, outside scores 0, and 5 when the category
+ *   has too few samples for a median (under 8, the same floor the
+ *   price_below_market flag uses).
+ * - View velocity, max 10: min(viewCount, 50) / 50 * 10.
+ */
+export interface RankScoreInput {
+  createdAtMs: number;
+  ratingAvg: number;
+  ratingCount: number;
+  hasVideo: boolean;
+  photoCount: number;
+  hasSerial: boolean;
+  locationVerified: boolean;
+  price: number;
+  categoryMedian: number;
+  categorySampleSize: number;
+  viewCount: number;
+}
+
+export function computeRankScore(input: RankScoreInput): number {
+  const now = Date.now();
+  const ageDays =
+    input.createdAtMs > 0
+      ? Math.max(0, (now - input.createdAtMs) / (24 * 60 * 60 * 1000))
+      : 0;
+  const recency = 40 * Math.max(0, 1 - ageDays / 14);
+  const rating =
+    input.ratingCount > 0 ? (input.ratingAvg / 5) * 20 : 0;
+  const completeness =
+    (input.hasVideo ? 10 : 0) +
+    (input.photoCount >= 4 ? 10 : 0) +
+    (input.hasSerial ? 5 : 0) +
+    (input.locationVerified ? 5 : 0);
+  let priceSanity = 5;
+  if (input.categorySampleSize >= PRICE_SANITY_MIN_SAMPLES && input.categoryMedian > 0) {
+    priceSanity =
+      input.price >= 0.5 * input.categoryMedian &&
+      input.price <= 2 * input.categoryMedian
+        ? 10
+        : 0;
+  }
+  const views = (Math.min(Math.max(input.viewCount, 0), 50) / 50) * 10;
+  const total = recency + rating + completeness + priceSanity + views;
+  return Math.round(total * 10) / 10;
+}
+
+function rankInputFromListing(
+  listing: admin.firestore.DocumentData,
+  seller: admin.firestore.DocumentData,
+  stats: admin.firestore.DocumentData | undefined,
+  overrides?: { price?: number; hasSerial?: boolean }
+): RankScoreInput {
+  const photos = asStringArray(listing.photos);
+  const videoUrl =
+    typeof listing.videoUrl === "string" ? listing.videoUrl : "";
+  return {
+    createdAtMs:
+      (listing.createdAt as admin.firestore.Timestamp | undefined)
+        ?.toMillis?.() ?? 0,
+    ratingAvg: typeof seller.ratingAvg === "number" ? seller.ratingAvg : 0,
+    ratingCount:
+      typeof seller.ratingCount === "number" ? seller.ratingCount : 0,
+    hasVideo: videoUrl.trim() !== "",
+    photoCount: photos.length,
+    hasSerial:
+      overrides?.hasSerial ??
+      (typeof listing.serialMasked === "string" &&
+        listing.serialMasked !== ""),
+    locationVerified: listing.locationVerified === true,
+    price:
+      overrides?.price ??
+      (typeof listing.price === "number" ? listing.price : 0),
+    categoryMedian:
+      typeof stats?.medianPrice === "number" ? stats.medianPrice : 0,
+    categorySampleSize:
+      typeof stats?.sampleSize === "number" ? stats.sampleSize : 0,
+    viewCount: typeof listing.viewCount === "number" ? listing.viewCount : 0,
+  };
+}
+
+/** Computes the rank score for one listing, reading the seller and
+ * category stats. Used by the price edit and rating paths; the
+ * publish checks compute inline from data they already read. */
+export async function rankScoreForListing(
+  db: admin.firestore.Firestore,
+  listing: admin.firestore.DocumentData,
+  overrides?: { price?: number; hasSerial?: boolean }
+): Promise<number> {
+  const sellerId = listing.sellerId as string;
+  const categoryId =
+    typeof listing.categoryId === "string" ? listing.categoryId : "";
+  const [sellerSnap, statsSnap] = await Promise.all([
+    db.collection("users").doc(sellerId).get(),
+    categoryId
+      ? db.collection("categoryStats").doc(categoryId).get()
+      : Promise.resolve(null),
+  ]);
+  return computeRankScore(
+    rankInputFromListing(
+      listing,
+      sellerSnap.data() ?? {},
+      statsSnap?.data(),
+      overrides
+    )
+  );
+}
+
+/**
+ * Recomputes rankScore for a seller's live listings after their
+ * rating aggregates change. Bounded (newest 100 seller listings,
+ * at most 50 live ones updated). Best-effort: failures are logged
+ * and swallowed, a rating must never fail over ranking.
+ */
+export async function recomputeSellerRankScores(
+  sellerId: string
+): Promise<void> {
+  try {
+    const db = admin.firestore();
+    const [sellerSnap, listingsSnap] = await Promise.all([
+      db.collection("users").doc(sellerId).get(),
+      db
+        .collection("listings")
+        .where("sellerId", "==", sellerId)
+        .limit(100)
+        .get(),
+    ]);
+    const seller = sellerSnap.data() ?? {};
+    const live = listingsSnap.docs
+      .filter((d) => d.data().status === "live")
+      .slice(0, 50);
+    if (live.length === 0) return;
+    const categoryIds = new Set<string>();
+    for (const doc of live) {
+      const c = doc.data().categoryId;
+      if (typeof c === "string" && c) categoryIds.add(c);
+    }
+    const statsByCategory = new Map<string, admin.firestore.DocumentData>();
+    await Promise.all(
+      [...categoryIds].map(async (categoryId) => {
+        const snap = await db
+          .collection("categoryStats")
+          .doc(categoryId)
+          .get();
+        if (snap.exists) statsByCategory.set(categoryId, snap.data()!);
+      })
+    );
+    const batch = db.batch();
+    for (const doc of live) {
+      const data = doc.data();
+      const categoryId =
+        typeof data.categoryId === "string" ? data.categoryId : "";
+      const score = computeRankScore(
+        rankInputFromListing(data, seller, statsByCategory.get(categoryId))
+      );
+      if (data.rankScore !== score) {
+        batch.update(doc.ref, {
+          rankScore: score,
+          rankScoreAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+      }
+    }
+    await batch.commit();
+  } catch (e) {
+    logger.warn("recomputeSellerRankScores failed", {
+      sellerId,
+      error: String(e),
+    });
+  }
+}
+
 // ------------------------------------------------- completed sales -------
 
 /**
@@ -341,6 +545,7 @@ interface CheckOutcome {
   serialNormalized: string | null;
   completedSales: number;
   storedCompletedSales: number;
+  rankScore: number;
 }
 
 /** Phase 1 of the checks: plain reads only, no writes. The serial
@@ -480,6 +685,15 @@ async function gatherCheckData(
   // Location: visibility flag only, never routes to pending alone.
   if (listing.locationVerified !== true) flags.push("location_unverified");
 
+  // Search rank score at publish, from the data already read here.
+  // The serial term uses the resolved serial, since serialMasked is
+  // only written by the checks themselves.
+  const rankScore = computeRankScore(
+    rankInputFromListing(listing, user, stats, {
+      hasSerial: serialNormalized !== null,
+    })
+  );
+
   return {
     flags,
     details,
@@ -488,6 +702,7 @@ async function gatherCheckData(
     serialNormalized,
     completedSales,
     storedCompletedSales,
+    rankScore,
   };
 }
 
@@ -592,6 +807,8 @@ export async function runListingChecks(
       reviewFlags: flags,
       reviewFlagDetails: details,
       checksDoneAt: admin.firestore.FieldValue.serverTimestamp(),
+      rankScore: outcome.rankScore,
+      rankScoreAt: admin.firestore.FieldValue.serverTimestamp(),
     };
     if (finalStatus === "live") {
       update.liveAt = admin.firestore.FieldValue.serverTimestamp();
@@ -696,6 +913,10 @@ export async function recheckSerial(listingId: string): Promise<void> {
   const sellerId = listing.sellerId as string;
   const key = serialIndexKey(normalized);
   const serialRef = db.collection("serialIndex").doc(key);
+  // The serial term of the rank score turns on with this write.
+  const rankScore = await rankScoreForListing(db, listing, {
+    hasSerial: true,
+  });
 
   await db.runTransaction(async (tx) => {
     const freshSnap = await tx.get(listingRef);
@@ -722,7 +943,11 @@ export async function recheckSerial(listingId: string): Promise<void> {
         sellerId,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
-      tx.update(listingRef, { serialMasked: serialMaskedFor(normalized) });
+      tx.update(listingRef, {
+        serialMasked: serialMaskedFor(normalized),
+        rankScore,
+        rankScoreAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
       return;
     }
     const holder = serialSnap.data() ?? {};
@@ -736,7 +961,11 @@ export async function recheckSerial(listingId: string): Promise<void> {
         },
         { merge: true }
       );
-      tx.update(listingRef, { serialMasked: serialMaskedFor(normalized) });
+      tx.update(listingRef, {
+        serialMasked: serialMaskedFor(normalized),
+        rankScore,
+        rankScoreAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
       return;
     }
     if (flags.includes("duplicate_serial")) return;
@@ -749,6 +978,8 @@ export async function recheckSerial(listingId: string): Promise<void> {
         duplicate_serial: { matchedListingId: holder.listingId ?? null },
       },
       serialMasked: serialMaskedFor(normalized),
+      rankScore,
+      rankScoreAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     tx.set(db.collection("adminNotifications").doc(), {
       type: "listing_review",

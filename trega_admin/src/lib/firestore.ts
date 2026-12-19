@@ -9,6 +9,7 @@ import {
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   updateDoc,
@@ -20,6 +21,7 @@ import {
 import { httpsCallable } from 'firebase/functions';
 import { db, functions } from './firebase';
 import type {
+  AdminAlert,
   AdminUser,
   AppConfig,
   AppVersionConfig,
@@ -34,14 +36,24 @@ import type {
   FeeConfig,
   KycStatus,
   Listing,
+  Metrics30d,
+  MetricsCounters,
   Order,
   OrderFees,
   OrderStatusHistoryEntry,
   Rating,
+  Referral,
+  ReferralPayout,
+  ReferralPayoutTotals,
   Report,
   ReportReason,
   ReviewFlag,
   ReviewFlagDetail,
+  SettlementRow,
+  SupportCategory,
+  SupportMessage,
+  SupportTicket,
+  SupportTicketStatus,
   UserLite,
 } from '../api/types';
 
@@ -76,6 +88,8 @@ function toUserLite(id: string, d: DocumentData): UserLite {
     completedSales: d.completedSales as number | undefined,
     completedPurchases: d.completedPurchases as number | undefined,
     banned: (d.banned as boolean) ?? false,
+    referralCode: typeof d.referralCode === 'string' ? d.referralCode : undefined,
+    referredBy: typeof d.referredBy === 'string' ? d.referredBy : undefined,
   };
 }
 
@@ -1200,6 +1214,574 @@ export function useAttentionCounts() {
   return { counts, loading, error, refresh: () => setTick((t) => t + 1) };
 }
 
+// ── Metrics, support, ops alerts, referrals (commit 2) ─────────────────
+
+/** Defensive number read: anything that is not a finite number is 0. */
+function num(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+/** Defensive string array read: keeps string entries only. */
+function strArr(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+
+function mapMetricsCounters(d: DocumentData): MetricsCounters {
+  const byStatus: Record<string, number> = {};
+  const raw = d.ordersByStatus;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      byStatus[k] = num(v);
+    }
+  }
+  return {
+    listingsLive: num(d.listingsLive),
+    listingsPending: num(d.listingsPending),
+    offersTotal: num(d.offersTotal),
+    ordersByStatus: byStatus,
+    gmvPaid: num(d.gmvPaid),
+    disputesTotal: num(d.disputesTotal),
+    disputesOpen: num(d.disputesOpen),
+    settlementsPendingTotal: num(d.settlementsPendingTotal),
+    settlementsPaidTotal: num(d.settlementsPaidTotal),
+    paidOrders: typeof d.paidOrders === 'number' ? num(d.paidOrders) : undefined,
+    recomputedAt: tsToIso(d.recomputedAt) || undefined,
+    updatedAt: tsToIso(d.updatedAt) || undefined,
+  };
+}
+
+/** metricsCounters/global, real-time. counters is null until the doc
+ * exists (exists false), which happens before the first recompute. */
+export function useMetricsCounters() {
+  const [counters, setCounters] = useState<MetricsCounters | null>(null);
+  const [exists, setExists] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, 'metricsCounters', 'global'),
+      (snap) => {
+        setExists(snap.exists());
+        setCounters(snap.exists() ? mapMetricsCounters(snap.data()) : null);
+        setError(null);
+        setLoading(false);
+      },
+      (e) => {
+        setError(e.message);
+        setLoading(false);
+      },
+    );
+    return unsub;
+  }, []);
+
+  return { counters, exists, loading, error };
+}
+
+const METRICS_30D_LIMIT = 1000;
+const METRICS_WINDOW_DAYS = 30;
+
+/** Last-30-days numbers from one bounded read: the newest 1000 orders
+ * by createdAt. The window counts orders created inside the last 30
+ * days; GMV sums amount over paid (SUCCESS) orders in that set;
+ * disputes counts orders in the set carrying a disputeStatus. When
+ * the read hits the limit and the oldest sampled order is still in
+ * the window, truncated is true and the window may be incomplete. */
+export function useMetrics30d() {
+  const [metrics, setMetrics] = useState<Metrics30d | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        setLoading(true);
+        const snap = await getDocs(
+          query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(METRICS_30D_LIMIT)),
+        );
+        if (cancelled) return;
+        const cutoffMs = Date.now() - METRICS_WINDOW_DAYS * 24 * HOUR_MS;
+        let orders = 0;
+        let paidOrders = 0;
+        let gmv = 0;
+        let disputes = 0;
+        let sampledPaidOrders = 0;
+        let sampledDisputes = 0;
+        let oldestMs = Number.POSITIVE_INFINITY;
+        snap.forEach((d) => {
+          const x = d.data();
+          const createdMs = new Date(tsToIso(x.createdAt)).getTime();
+          if (Number.isNaN(createdMs)) return;
+          if (createdMs < oldestMs) oldestMs = createdMs;
+          const isPaid = x.paymentStatus === 'SUCCESS';
+          const hasDispute = typeof x.disputeStatus === 'string' && !!x.disputeStatus;
+          if (isPaid) sampledPaidOrders += 1;
+          if (hasDispute) sampledDisputes += 1;
+          if (createdMs < cutoffMs) return;
+          orders += 1;
+          if (isPaid) {
+            paidOrders += 1;
+            gmv += num(x.amount);
+          }
+          if (hasDispute) disputes += 1;
+        });
+        setMetrics({
+          windowDays: METRICS_WINDOW_DAYS,
+          sampledOrders: snap.size,
+          truncated: snap.size >= METRICS_30D_LIMIT && oldestMs >= cutoffMs,
+          orders,
+          paidOrders,
+          gmv,
+          disputes,
+          sampledPaidOrders,
+          sampledDisputes,
+        });
+        setError(null);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : 'Failed to load 30 day metrics.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [tick]);
+
+  return { metrics, loading, error, refresh: () => setTick((t) => t + 1) };
+}
+
+/** Payout reconciliation rows: orders whose settlement is eligible
+ * (including the legacy ready rule from attentionKinds) or paid.
+ * Reads the newest 1000 orders raw, filters in code, then enriches
+ * only the matching rows with the seller name and the payout UPI
+ * from the listing private details, the same source the Orders
+ * settlement block uses. Amount is the seller payout when recorded,
+ * else the order amount. */
+export function useSettlementRecon() {
+  const [rows, setRows] = useState<SettlementRow[]>([]);
+  const [eligibleTotal, setEligibleTotal] = useState(0);
+  const [paidTotal, setPaidTotal] = useState(0);
+  const [truncated, setTruncated] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        setLoading(true);
+        const snap = await getDocs(
+          query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(1000)),
+        );
+        if (cancelled) return;
+        const nowMs = Date.now();
+        const matches: Array<{ id: string; d: DocumentData; status: 'eligible' | 'paid' }> = [];
+        snap.forEach((d) => {
+          const x = d.data();
+          if (x.settlementStatus === 'paid') {
+            matches.push({ id: d.id, d: x, status: 'paid' });
+            return;
+          }
+          const kinds = attentionKinds(
+            {
+              status: (x.status as string) ?? '',
+              paymentStatus: (x.paymentStatus as string) ?? '',
+              paymentDeadline: tsToIso(x.paymentDeadline) || undefined,
+              parcelDeadline: tsToIso(x.parcelDeadline) || undefined,
+              shipmentStatus: x.shipmentStatus as string | undefined,
+              disputeStatus: x.disputeStatus as string | undefined,
+              settlementStatus: x.settlementStatus as string | undefined,
+              deliveredAt: tsToIso(x.deliveredAt) || undefined,
+              createdAt: tsToIso(x.createdAt) || undefined,
+            },
+            nowMs,
+          );
+          if (kinds.includes('settlement_ready')) {
+            matches.push({ id: d.id, d: x, status: 'eligible' });
+          }
+        });
+        const mapped = await Promise.all(
+          matches.map(async (m) => {
+            const sellerId = (m.d.sellerId as string) ?? '';
+            const listingId = (m.d.listingId as string) ?? '';
+            const [seller, payoutUpi] = await Promise.all([
+              fetchUserLite(sellerId),
+              listingId ? fetchPayoutUpi(listingId) : Promise.resolve(null),
+            ]);
+            const fees = toOrderFees(m.d.fees);
+            const amount = fees?.sellerPayout ?? num(m.d.sellerPayout) ?? num(m.d.amount);
+            const row: SettlementRow = {
+              orderId: m.id,
+              sellerId,
+              sellerName: seller.name,
+              amount: amount > 0 ? amount : num(m.d.amount),
+              upiId: payoutUpi ?? '',
+              status: m.status,
+              paidAt: tsToIso(m.d.settlementPaidAt) || undefined,
+              utr: typeof m.d.settlementReference === 'string' ? m.d.settlementReference : undefined,
+              createdAt: tsToIso(m.d.createdAt),
+            };
+            return row;
+          }),
+        );
+        if (cancelled) return;
+        mapped.sort((a, b) => {
+          if (a.status !== b.status) return a.status === 'eligible' ? -1 : 1;
+          return (b.createdAt || '').localeCompare(a.createdAt || '');
+        });
+        setRows(mapped);
+        setEligibleTotal(mapped.filter((r) => r.status === 'eligible').reduce((s, r) => s + r.amount, 0));
+        setPaidTotal(mapped.filter((r) => r.status === 'paid').reduce((s, r) => s + r.amount, 0));
+        setTruncated(snap.size >= 1000);
+        setError(null);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : 'Failed to load settlements.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [tick]);
+
+  return { rows, eligibleTotal, paidTotal, truncated, loading, error, refresh: () => setTick((t) => t + 1) };
+}
+
+async function mapSupportTicket(id: string, d: DocumentData): Promise<SupportTicket> {
+  const uid = (d.uid as string) ?? '';
+  const listingId = typeof d.listingId === 'string' && d.listingId ? d.listingId : undefined;
+  const [user, listing] = await Promise.all([
+    fetchUserLite(uid),
+    listingId ? fetchListingLite(listingId) : Promise.resolve(null),
+  ]);
+  return {
+    id,
+    uid,
+    userName: user.name,
+    category: (d.category as SupportCategory) ?? 'other',
+    subject: (d.subject as string) ?? '',
+    status: (d.status as SupportTicketStatus) ?? 'open',
+    orderId: typeof d.orderId === 'string' && d.orderId ? d.orderId : undefined,
+    listingId,
+    listingTitle: listing?.title,
+    unreadForUser: (d.unreadForUser as boolean) ?? false,
+    unreadForAdmin: (d.unreadForAdmin as boolean) ?? false,
+    createdAt: tsToIso(d.createdAt),
+    updatedAt: tsToIso(d.updatedAt) || undefined,
+    lastMessageAt: tsToIso(d.lastMessageAt) || undefined,
+  };
+}
+
+const byLastMessage = (a: SupportTicket, b: SupportTicket) =>
+  (b.lastMessageAt || b.updatedAt || b.createdAt || '').localeCompare(
+    a.lastMessageAt || a.updatedAt || a.createdAt || '',
+  );
+
+/** Support queue for one status tab (open, answered, closed). The
+ * status filter is single-field; sort and search are client-side. */
+export function useSupportTickets(
+  status: SupportTicketStatus,
+  page: number,
+  pageSize: number,
+  search: string,
+): Paged<SupportTicket> {
+  return usePagedQuery<SupportTicket>(
+    'supportTickets',
+    [where('status', '==', status)],
+    `support|${status}|${page}|${search}`,
+    mapSupportTicket,
+    {
+      page,
+      pageSize,
+      search,
+      searchIn: (t) => `${t.subject} ${t.userName} ${t.category} ${t.orderId ?? ''} ${t.id}`,
+      sort: byLastMessage,
+    },
+  );
+}
+
+function mapSupportMessage(id: string, d: DocumentData): SupportMessage {
+  const from = (d.from as string) ?? '';
+  return {
+    id,
+    from,
+    fromAdmin: from === 'admin',
+    text: (d.text as string) ?? '',
+    photoUrl: typeof d.photoUrl === 'string' && d.photoUrl ? d.photoUrl : undefined,
+    createdAt: tsToIso(d.createdAt),
+  };
+}
+
+/** One ticket thread, oldest first, real-time. Bounded at the newest
+ * 200 messages by the subcollection order. */
+export function useSupportMessages(ticketId: string | null) {
+  const [messages, setMessages] = useState<SupportMessage[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!ticketId) {
+      setMessages([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    setLoading(true);
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'supportTickets', ticketId, 'messages'),
+        orderBy('createdAt', 'asc'),
+        limit(200),
+      ),
+      (snap) => {
+        setMessages(snap.docs.map((d) => mapSupportMessage(d.id, d.data())));
+        setError(null);
+        setLoading(false);
+      },
+      (e) => {
+        setError(e.message);
+        setLoading(false);
+      },
+    );
+    return unsub;
+  }, [ticketId]);
+
+  return { messages, loading, error };
+}
+
+function mapAdminAlert(id: string, d: DocumentData): AdminAlert {
+  return {
+    id,
+    type: (d.type as string) ?? 'unknown',
+    severity: (d.severity as string) ?? 'medium',
+    refId: (d.refId as string) ?? '',
+    message: (d.message as string) ?? '',
+    status: (d.status as string) ?? 'open',
+    dedupeKey: typeof d.dedupeKey === 'string' ? d.dedupeKey : undefined,
+    createdAt: tsToIso(d.createdAt),
+    acknowledgedAt: tsToIso(d.acknowledgedAt) || undefined,
+  };
+}
+
+/** Ops alerts for one status tab. openCount is the open total from
+ * the same bounded read (newest 200 alerts), so the dashboard strip
+ * and the alerts page agree. */
+export function useAdminAlerts(status: 'open' | 'acknowledged' | 'all') {
+  const [rows, setRows] = useState<AdminAlert[]>([]);
+  const [openCount, setOpenCount] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const constraints: QueryConstraint[] =
+      status === 'all' ? [] : [where('status', '==', status)];
+    const unsub = onSnapshot(
+      query(collection(db, 'adminAlerts'), ...constraints, limit(200)),
+      (snap) => {
+        if (cancelled) return;
+        const mapped = snap.docs.map((d) => mapAdminAlert(d.id, d.data()));
+        mapped.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setRows(mapped);
+        setError(null);
+        setLoading(false);
+      },
+      (e) => {
+        if (!cancelled) {
+          setError(e.message);
+          setLoading(false);
+        }
+      },
+    );
+    const unsubCount = onSnapshot(
+      query(collection(db, 'adminAlerts'), where('status', '==', 'open'), limit(200)),
+      (snap) => {
+        if (!cancelled) setOpenCount(snap.size);
+      },
+      () => {
+        /* the count is decoration; the rows listener reports errors */
+      },
+    );
+    return () => {
+      cancelled = true;
+      unsub();
+      unsubCount();
+    };
+  }, [status, tick]);
+
+  return { rows, openCount, loading, error, refresh: () => setTick((t) => t + 1) };
+}
+
+async function mapReferralPayout(id: string, d: DocumentData): Promise<ReferralPayout> {
+  const uid = (d.uid as string) ?? '';
+  const user = await fetchUserLite(uid);
+  return {
+    id,
+    uid,
+    userName: user.name,
+    referralId: (d.referralId as string) ?? '',
+    orderId: (d.orderId as string) ?? '',
+    amount: num(d.amount),
+    upiId: typeof d.upiId === 'string' && d.upiId ? d.upiId : undefined,
+    status: (d.status as ReferralPayout['status']) ?? 'pending_details',
+    rejectReason: typeof d.rejectReason === 'string' && d.rejectReason ? d.rejectReason : undefined,
+    fraudFlags: strArr(d.fraudFlags),
+    createdAt: tsToIso(d.createdAt),
+    readyAt: tsToIso(d.readyAt) || undefined,
+    paidAt: tsToIso(d.paidAt) || undefined,
+    utr: typeof d.utr === 'string' && d.utr ? d.utr : undefined,
+  };
+}
+
+/** Referral payout queue for one status tab (pending_details, ready,
+ * paid, rejected). Single-field status filter, client-side sort. */
+export function useReferralPayouts(
+  status: string,
+  page: number,
+  pageSize: number,
+  search: string,
+): Paged<ReferralPayout> {
+  return usePagedQuery<ReferralPayout>(
+    'referralPayouts',
+    [where('status', '==', status)],
+    `referralPayouts|${status}|${page}|${search}`,
+    mapReferralPayout,
+    {
+      page,
+      pageSize,
+      search,
+      searchIn: (p) => `${p.userName} ${p.upiId ?? ''} ${p.orderId} ${p.id} ${p.fraudFlags.join(' ')}`,
+      sort: byNewest,
+    },
+  );
+}
+
+/** Referral payout totals from one bounded raw read (newest 1000
+ * payouts, no per-row enrichment). truncated marks a full read. */
+export function useReferralPayoutTotals() {
+  const [totals, setTotals] = useState<ReferralPayoutTotals | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const unsub = onSnapshot(
+      query(collection(db, 'referralPayouts'), limit(1000)),
+      (snap) => {
+        if (cancelled) return;
+        const t: ReferralPayoutTotals = {
+          sampled: snap.size,
+          truncated: snap.size >= 1000,
+          paidTotal: 0,
+          paidCount: 0,
+          readyTotal: 0,
+          readyCount: 0,
+          pendingDetailsTotal: 0,
+          pendingDetailsCount: 0,
+          pendingTotal: 0,
+          rejectedCount: 0,
+          flaggedCount: 0,
+        };
+        snap.forEach((d) => {
+          const x = d.data();
+          const amount = num(x.amount);
+          if (strArr(x.fraudFlags).length > 0) t.flaggedCount += 1;
+          if (x.status === 'paid') {
+            t.paidTotal += amount;
+            t.paidCount += 1;
+          } else if (x.status === 'ready') {
+            t.readyTotal += amount;
+            t.readyCount += 1;
+          } else if (x.status === 'pending_details') {
+            t.pendingDetailsTotal += amount;
+            t.pendingDetailsCount += 1;
+          } else if (x.status === 'rejected') {
+            t.rejectedCount += 1;
+          }
+        });
+        t.pendingTotal = t.readyTotal + t.pendingDetailsTotal;
+        setTotals(t);
+        setError(null);
+        setLoading(false);
+      },
+      (e) => {
+        if (!cancelled) {
+          setError(e.message);
+          setLoading(false);
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [tick]);
+
+  return { totals, loading, error, refresh: () => setTick((t) => t + 1) };
+}
+
+async function mapReferral(id: string, d: DocumentData): Promise<Referral> {
+  const referrerUid = (d.referrerUid as string) ?? '';
+  const inviteeUid = (d.inviteeUid as string) ?? '';
+  const [referrer, invitee] = await Promise.all([
+    fetchUserLite(referrerUid),
+    fetchUserLite(inviteeUid),
+  ]);
+  return {
+    id,
+    referrerUid,
+    referrerName: referrer.name,
+    inviteeUid,
+    inviteeName: invitee.name,
+    code: (d.code as string) ?? '',
+    status: (d.status as Referral['status']) ?? 'attributed',
+    blockReason: typeof d.blockReason === 'string' && d.blockReason ? d.blockReason : undefined,
+    qualifyingOrderId:
+      typeof d.qualifyingOrderId === 'string' && d.qualifyingOrderId ? d.qualifyingOrderId : undefined,
+    createdAt: tsToIso(d.createdAt),
+    rewardedAt: tsToIso(d.rewardedAt) || undefined,
+  };
+}
+
+/** Referral attributions, newest first. The status filter is
+ * single-field; "all" reads the bounded newest set. */
+export function useReferrals(
+  status: string,
+  page: number,
+  pageSize: number,
+  search: string,
+): Paged<Referral> {
+  const constraints: QueryConstraint[] =
+    status === 'all' ? [] : [where('status', '==', status)];
+  return usePagedQuery<Referral>(
+    'referrals',
+    constraints,
+    `referrals|${status}|${page}|${search}`,
+    mapReferral,
+    {
+      page,
+      pageSize,
+      search,
+      searchIn: (r) =>
+        `${r.referrerName} ${r.inviteeName} ${r.code} ${r.blockReason ?? ''} ${r.qualifyingOrderId ?? ''}`,
+      sort: byNewest,
+    },
+  );
+}
+
 // ── Cloud Functions callables (exact names from trega_functions/src/index.ts) ──
 const reviewListingFn = httpsCallable<{ listingId: string; decision: 'approve' | 'reject'; reason?: string }, { status: string }>(
   functions,
@@ -1402,6 +1984,94 @@ const markSettlementPaidFn = httpsCallable<{ orderId: string; reference: string 
 export async function markSettlementPaid(orderId: string, reference: string): Promise<void> {
   try {
     await markSettlementPaidFn({ orderId, reference });
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const recomputeMetricsFn = httpsCallable<Record<string, never>, Record<string, unknown>>(
+  functions,
+  'recomputeMetrics',
+);
+
+/** Rebuilds metricsCounters/global from bounded server scans and
+ * stamps recomputedAt. The dashboard picks the new counters up
+ * through its snapshot listener. */
+export async function recomputeMetrics(): Promise<void> {
+  try {
+    await recomputeMetricsFn({});
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const replySupportTicketFn = httpsCallable<
+  { ticketId: string; text: string; photoUrl?: string },
+  { replied: boolean }
+>(functions, 'replySupportTicket');
+
+/** Admin reply on a support ticket. The server sets the ticket to
+ * answered and notifies the user (support_reply). */
+export async function replySupportTicket(ticketId: string, text: string): Promise<void> {
+  try {
+    await replySupportTicketFn({ ticketId, text });
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const closeSupportTicketFn = httpsCallable<{ ticketId: string }, { closed: boolean }>(
+  functions,
+  'closeSupportTicket',
+);
+
+export async function closeSupportTicket(ticketId: string): Promise<void> {
+  try {
+    await closeSupportTicketFn({ ticketId });
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const ackAdminAlertFn = httpsCallable<{ alertId: string }, { acknowledged: boolean }>(
+  functions,
+  'ackAdminAlert',
+);
+
+/** Acknowledges one ops alert. The alert stays in the list under the
+ * acknowledged tab; a fresh occurrence writes a new alert. */
+export async function ackAdminAlert(alertId: string): Promise<void> {
+  try {
+    await ackAdminAlertFn({ alertId });
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const markReferralPayoutPaidFn = httpsCallable<{ payoutId: string; utr: string }, { paid: boolean }>(
+  functions,
+  'markReferralPayoutPaid',
+);
+
+/** Records a manual UPI referral payout as paid, with the UTR from
+ * the bank transfer. The money moves outside the system. */
+export async function markReferralPayoutPaid(payoutId: string, utr: string): Promise<void> {
+  try {
+    await markReferralPayoutPaidFn({ payoutId, utr });
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const rejectReferralPayoutFn = httpsCallable<{ payoutId: string; reason: string }, { rejected: boolean }>(
+  functions,
+  'rejectReferralPayout',
+);
+
+/** Rejects a referral payout. The reason is shown to the user. */
+export async function rejectReferralPayout(payoutId: string, reason: string): Promise<void> {
+  try {
+    await rejectReferralPayoutFn({ payoutId, reason });
   } catch (e) {
     throw new Error(callableError(e));
   }

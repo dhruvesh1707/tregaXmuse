@@ -8,6 +8,8 @@ import '../../features/orders/screens/orders_screen.dart';
 import '../../features/profile/screens/kyc_screen.dart';
 import '../../features/profile/screens/my_listings_screen.dart';
 import '../../features/profile/screens/profile_screen.dart';
+import '../../features/profile/screens/referral_screen.dart';
+import '../../features/support/screens/support_thread_screen.dart';
 import '../../features/search/screens/category_screen.dart';
 import '../../features/search/screens/search_screen.dart';
 import '../../features/wishlist/screens/wishlist_screen.dart';
@@ -51,6 +53,10 @@ NotificationTarget? pendingNotificationTarget;
 ///   out_for_delivery / parcel_info_received -> order tracking
 /// - settlement_eligible -> the order, else Orders
 /// - listing_review -> My Listings (review outcome)
+/// - support_reply -> the ticket thread (ticketId in data)
+/// - referral_reward_ready / referral_payout_paid /
+///   referral_payout_rejected -> the referral screen (payoutId
+///   in data; the screen lists every reward)
 NotificationTarget? targetForNotification({
   required String type,
   required Map<String, dynamic> data,
@@ -63,6 +69,7 @@ NotificationTarget? targetForNotification({
   final listingId = str('listingId');
   final bidId = str('bidId');
   final orderId = str('orderId');
+  final ticketId = str('ticketId');
 
   switch (type) {
     case 'bid_received':
@@ -167,6 +174,15 @@ NotificationTarget? targetForNotification({
         );
       }
       return null;
+    case 'support_reply':
+      if (ticketId != null) {
+        return NotificationTarget(SupportThreadScreen.routeName, ticketId);
+      }
+      return const NotificationTarget(ProfileScreen.routeName);
+    case 'referral_reward_ready':
+    case 'referral_payout_paid':
+    case 'referral_payout_rejected':
+      return const NotificationTarget(ReferralScreen.routeName);
     case 'bid':
       return const NotificationTarget(BidsOffersScreen.routeName);
     case 'listing':

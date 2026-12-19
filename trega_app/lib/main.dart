@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -12,7 +13,12 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app.dart';
+import 'core/firebase/functions_service.dart';
 import 'core/navigation/deep_link.dart';
+import 'core/referral/referral_attribution.dart';
+import 'core/widgets/trega_toast.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'core/network/connectivity_service.dart';
 import 'core/notifications/notification_router.dart';
 import 'features/listing_detail/screens/listing_detail_screen.dart';
@@ -170,7 +176,7 @@ void _routePushMessage(RemoteMessage message) {
       ?.pushNamed(target.routeName, arguments: target.arguments);
 }
 
-/// Deep links from shared listings:
+/// Deep links from shared listings and referral invites:
 ///   - trega://listing/<id> (custom scheme), and
 ///   - https://listings.trega.in/l/<id> (Android App Links, the manifest
 ///     declares autoVerify for this host/path, and assetlinks.json proves
@@ -179,7 +185,52 @@ void _routePushMessage(RemoteMessage message) {
 /// Cold start: stashed for the splash screen (navigator isn't up yet),
 /// same mechanism as a tapped push on a terminated app.
 /// Warm (app already running): routed immediately like a tapped push.
+/// Referral links: trega://referral/<code> and
+/// https://trega.in/r/<code> (the share link). The code is
+/// stashed on-device; attribution happens at profile setup for
+/// new users, at sign-in for returning users inside the
+/// window, or right away on a warm link when already signed
+/// in. Server rules decide eligibility; the outcome renders
+/// as a toast and never blocks anything.
+///
+/// Note: https app-link verification for trega.in (assetlinks
+/// plus the manifest intent filter) is a native-config step;
+/// the custom scheme works wherever the scheme is registered.
+Future<void> _handleReferralLink(String code, {required bool cold}) async {
+  final normalized = ReferralCodeStore.normalize(code);
+  if (normalized == null) return;
+  await ReferralCodeStore.save(normalized);
+  if (cold) return;
+  if (FirebaseAuth.instance.currentUser == null) return;
+  final functions =
+      FunctionsService(FirebaseFunctions.instanceFor(region: 'asia-south1'));
+  final result = await attemptStashedReferral(functions);
+  if (result == null) return;
+  final context = tregaNavigatorKey.currentContext;
+  if (context == null || !context.mounted) return;
+  await showTregaToast(
+    context,
+    result.message,
+    title: result.applied ? 'Referral applied' : 'Referral code',
+    kind: result.applied ? TregaToastKind.success : TregaToastKind.info,
+  );
+}
+
 void _handleDeepLink(Uri uri, {required bool cold}) {
+  String? referralCode;
+  if (uri.scheme == 'trega' && uri.host == 'referral') {
+    referralCode =
+        uri.pathSegments.isNotEmpty ? uri.pathSegments.first : null;
+  } else if (uri.scheme == 'https' &&
+      uri.host == 'trega.in' &&
+      uri.pathSegments.length >= 2 &&
+      uri.pathSegments.first == 'r') {
+    referralCode = uri.pathSegments[1];
+  }
+  if (referralCode != null && referralCode.isNotEmpty) {
+    unawaited(_handleReferralLink(referralCode, cold: cold));
+    return;
+  }
   String? id;
   if (uri.scheme == 'trega' && uri.host == 'listing') {
     id = uri.pathSegments.isNotEmpty ? uri.pathSegments.first : null;
@@ -214,23 +265,39 @@ Future<void> main() async {
     FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
     return true;
   };
-  // No crash noise from debug builds; release/profile report normally.
-  await FirebaseCrashlytics.instance
-      .setCrashlyticsCollectionEnabled(!kDebugMode);
+  // No crash noise from debug builds; release/profile report
+  // normally. Collection toggling does not gate the first
+  // frame, so it runs unawaited: the error handlers above are
+  // already wired synchronously.
+  unawaited(
+    FirebaseCrashlytics.instance
+        .setCrashlyticsCollectionEnabled(!kDebugMode)
+        .catchError((_) {}),
+  );
 
   FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
 
-  // iOS: show the banner + badge + sound even when the app is in the
-  // foreground. Without this, foreground pushes are silently swallowed.
-  await FirebaseMessaging.instance.setForegroundNotificationPresentationOptions(
-    alert: true,
-    badge: true,
-    sound: true,
+  // iOS: show the banner + badge + sound even when the app is
+  // in the foreground. Without this, foreground pushes are
+  // silently swallowed. Unawaited for startup: presentation
+  // options matter when a push arrives, not for first paint.
+  unawaited(
+    FirebaseMessaging.instance
+        .setForegroundNotificationPresentationOptions(
+          alert: true,
+          badge: true,
+          sound: true,
+        )
+        .catchError((_) {}),
   );
 
-  // Android: create the alerts channel + show foreground pushes (FCM
-  // never displays a push while the app is open). No-op pieces on iOS.
-  await _initLocalNotifications();
+  // Android: create the alerts channel + show foreground
+  // pushes (FCM never displays a push while the app is open).
+  // No-op pieces on iOS. Unawaited for startup: the channel
+  // and the foreground listener land moments after first
+  // paint, before any push can realistically arrive. The
+  // Android-only guard inside stays load-bearing.
+  unawaited(_initLocalNotifications().catchError((_) {}));
 
   // Tapping a push while the app is backgrounded: the navigator is already
   // up, so route straight away.
@@ -269,9 +336,12 @@ Future<void> main() async {
     cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
   );
 
-  // Connectivity: start monitoring before the first screen builds, so the
-  // offline pill and no-internet error states read the correct state.
-  await ConnectivityService.instance.init();
+  // Connectivity: start monitoring alongside first paint
+  // instead of gating it. The service defaults to online and
+  // corrects itself on the first platform read, so the
+  // offline pill settles within the first frames; network
+  // actions re-check at tap time either way.
+  unawaited(ConnectivityService.instance.init().catchError((_) {}));
 
   runApp(const ProviderScope(child: TregaApp()));
 }

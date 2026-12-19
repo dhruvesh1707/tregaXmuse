@@ -58,6 +58,24 @@ String functionsErrorMessage(Object e, {String fallback = 'Something went wrong.
 /// - `updateListingPickup` ({listingId, pickupAddress, pickupLat?,
 ///   pickupLng?, pickupAccuracyM?, locationSource}) -> {success},
 ///   booked orders keep their own snapshot
+/// - `createSupportTicket` ({category, subject, message, orderId?,
+///   listingId?}) -> {success, ticketId}, opens a support thread;
+///   the first message text rides in `message`
+/// - `replySupportTicket` ({ticketId, text?, photoUrl?}) ->
+///   {success}, owner reply reopens, admin reply answers; a photo
+///   reply carries the uploaded `supportMedia/` URL
+/// - `closeSupportTicket` ({ticketId}) -> {success}
+/// - `getReferralInfo` () -> {code, referredBy?, canAttribute?,
+///   referralRewardsEarned, referralRewardCap}, the caller's
+///   shareable referral code plus cap progress (a referrer
+///   earns for at most 10 friends; the invitee reward is not
+///   capped by the referrer cap)
+/// - `attributeReferral` ({code}) -> {success}, first login only;
+///   refused when already attributed or the account is older
+///   than 7 days
+/// - `submitPayoutUpi` ({payoutId, upiId, saveForReuse}) ->
+///   {success}, attaches a UPI ID to one referral payout; with
+///   consent it is also saved to the private payout doc for reuse
 class FunctionsService {
   FunctionsService(this._functions);
 
@@ -320,6 +338,95 @@ class FunctionsService {
     await _functions
         .httpsCallable('deleteSavedSearch')
         .call({'searchId': searchId});
+  }
+
+  // -------------------------------------------------------- support tickets
+
+  /// Opens a support ticket and returns its id. The first message
+  /// text goes in [message]; a photo, when the user picked one, is
+  /// uploaded to `supportMedia/{ticketId}/` afterwards and sent
+  /// with [replySupportTicket], because the storage rule needs
+  /// the ticket to exist first.
+  Future<String> createSupportTicket({
+    required String category,
+    required String subject,
+    required String message,
+    String? orderId,
+    String? listingId,
+  }) async {
+    final result =
+        await _functions.httpsCallable('createSupportTicket').call({
+      'category': category,
+      'subject': subject,
+      'message': message,
+      if (orderId != null && orderId.isNotEmpty) 'orderId': orderId,
+      if (listingId != null && listingId.isNotEmpty)
+        'listingId': listingId,
+    });
+    final data = Map<String, dynamic>.from(result.data as Map);
+    final ticketId = data['ticketId'] ?? data['id'];
+    if (ticketId is String && ticketId.isNotEmpty) return ticketId;
+    throw StateError('Support ticket was created without an id.');
+  }
+
+  /// Adds a message to a ticket. At least one of [text] and
+  /// [photoUrl] must carry content; the photo-only call is how a
+  /// picked photo joins the thread after upload.
+  Future<void> replySupportTicket({
+    required String ticketId,
+    String? text,
+    String? photoUrl,
+  }) async {
+    await _functions.httpsCallable('replySupportTicket').call({
+      'ticketId': ticketId,
+      if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
+      if (photoUrl != null && photoUrl.isNotEmpty) 'photoUrl': photoUrl,
+    });
+  }
+
+  /// Closes a ticket (owner or admin). Closed tickets accept no
+  /// further replies; the thread stays readable.
+  Future<void> closeSupportTicket({required String ticketId}) async {
+    await _functions
+        .httpsCallable('closeSupportTicket')
+        .call({'ticketId': ticketId});
+  }
+
+  // ------------------------------------------------------------- referrals
+
+  /// The caller's referral code and attribution state.
+  Future<Map<String, dynamic>> getReferralInfo() async {
+    final result =
+        await _functions.httpsCallable('getReferralInfo').call();
+    return Map<String, dynamic>.from(result.data as Map);
+  }
+
+  /// Attributes this account to the owner of [code]. First login
+  /// only: the server refuses when the account is already
+  /// attributed or was created more than 7 days ago, and refuses
+  /// self-referral. Callers render the refusal and never block
+  /// signup on it.
+  Future<void> attributeReferral({required String code}) async {
+    await _functions
+        .httpsCallable('attributeReferral')
+        .call({'code': code.trim().toUpperCase()});
+  }
+
+  /// Attaches a UPI ID to one of the caller's referral payouts,
+  /// moving it from `pending_details` to `ready`. With
+  /// [saveForReuse] the server also stores the UPI ID in the
+  /// caller's private payout doc, only with the consent the UI
+  /// collected. A UPI ID is never shown to another user.
+  Future<void> submitPayoutUpi({
+    required String payoutId,
+    required String upiId,
+    required bool saveForReuse,
+  }) async {
+    await _functions.httpsCallable('submitPayoutUpi').call({
+      'payoutId': payoutId,
+      'upiId': upiId.trim(),
+      'saveForReuse': saveForReuse,
+    });
   }
 
   // ---------------------------------------------------------- account

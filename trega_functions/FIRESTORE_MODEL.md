@@ -25,6 +25,10 @@ by design, negotiation happens through structured bids/offers.
 | banned | boolean? | server/admin only; true blocks selling, bidding, accepting and KYC (see `bannedIdentities`) |
 | bannedAt / banReason | timestamp? / string? | set by `banUser`; kept as history after an unban |
 | unbannedAt / unbannedBy | timestamp? / string? | set by `unbanUser` |
+| referralCode | string? | server-generated unique 8-char invite code, claimed lazily by `getReferralInfo` against `referralCodes/{code}`; never client-writable |
+| referredBy | string? | referrer uid, server-written once by `attributeReferral` inside the first 7 days; never changeable |
+| referredAt | timestamp? | when attribution landed |
+| referralRewardsEarned | number? | server-written count of Rs 100 referrer rewards earned; incremented in the same transaction that creates a referrer payout and capped by `flags.referralRewardCap` (default 10) |
 | createdAt | timestamp | |
 
 The client update allow-list in `firestore.rules` is unchanged, so
@@ -100,6 +104,8 @@ of `config/app`.
 | videoRequired | true | when true, a new listing without a video is routed to admin review with the `missing_video` flag; when false, listings may go live without a video (the app also stops requiring one) |
 | savedSearchAlerts | true | when false, the saved-search match trigger is a no-op (saved searches still save, nobody is notified) |
 | ratingsEnabled | true | when false, `submitRating` refuses new ratings and the app hides rating prompts; existing ratings stay readable |
+| referralProgram | true | when false, referral codes still attribute but the reward sweep creates no new payouts |
+| referralRewardCap | 10 | maximum Rs 100 rewards one referrer can earn (so at most Rs 1,000 at the default). Numeric flag, read by `readFeatureFlags`; the invitee side is never capped by it |
 
 Enforcement is per platform. At launch (splash flow) the app reads this
 doc and compares the installed build number (integer, from
@@ -215,6 +221,8 @@ false` for clients).
 | locationVerified | boolean? | true when the pickup point came from a GPS fix, false for manual entry |
 | previousPrice | number? | price before the last `editListingPrice`, for price-drop display |
 | priceUpdatedAt | timestamp? | server-set on price edit |
+| rankScore | number? | server-computed search relevance score, 0 to 100; see the formula below. Absent on listings published before commit 2 until a price edit or a seller rating recomputes it |
+| rankScoreAt | timestamp? | when `rankScore` was last computed |
 | status | string | `draft` → `live` → `sold` → `archived` (48h after payment), `pending` (publish checks or an admin hold routed it to review), or `rejected` |
 | rejectionReason | string? | set when flagged/rejected |
 | acceptedBidId | string? | bids/{id} once seller accepts an offer |
@@ -263,6 +271,23 @@ notification reflects the outcome and the flags, and the seller is
 notified when a listing lands in pending or rejected. Going live
 (through the checks or an admin approval) refreshes
 `categoryStats` and notifies matching saved searches.
+
+Search rank score (`rankScore`, commit 2, computed in `safety.ts`):
+the server scores every listing 0 to 100 for the app's
+Recommended sort. The formula is recency (max 40, linear decay
+over 14 days from `createdAt`) plus seller rating
+(`ratingAvg / 5 * 20`, 0 with no ratings) plus completeness
+(video 10, four or more photos 10, a serial on file 5,
+GPS-verified pickup location 5) plus price sanity (10 when the
+price sits within 0.5x to 2x of the category median, 0 outside,
+5 when the category has under 8 samples) plus view velocity
+(`min(viewCount, 50) / 50 * 10`). It is computed at publish
+inside the checks, recomputed on price edit, and recomputed for
+a seller's live listings (bounded 50) whenever their rating
+aggregates change through `submitRating` or `hideRating`. The
+view term uses `viewCount` at compute time; there is no
+per-view recompute. The app sorts fetched results by
+`rankScore` descending client-side; the feed query is unchanged.
 
 `reviewListing` (admin claim) may set
 `live`/`rejected` from `live` or legacy `pending`. Payment flips a
@@ -363,6 +388,7 @@ the Shiprocket panel.
 | buyerConfirmedAt | timestamp? | when the buyer confirmed receipt via `confirmDelivery` |
 | deliveryProof | string? | `buyer_confirmed` or `courier_timeout` (the 48-hour sweep confirmed it) |
 | aggregatesCounted | boolean? | set once when the order's completed sale and purchase were counted into the user aggregates |
+| metricsCounted | boolean? | set once when the order's amount was counted into `metricsCounters/global.gmvPaid` by `applyPaymentSuccess`; late payments on cancelled orders are never counted |
 | statusHistory | array? | order timeline: `{status, at, by: system\|buyer\|seller\|admin\|courier, note?}` entries appended on every status or payment transition by `appendStatusHistory` (`orderHistory.ts`); absent on legacy orders, whose timeline falls back to the existing timestamp fields |
 | cfOrderId | number? | Cashfree order id |
 | cfOrderRef | string? | our `trega_<orderId>` reference |
@@ -538,6 +564,172 @@ listing write: a different seller holding the serial flags
 `duplicate_serial` and routes the listing to review; the same
 seller relisting their own item just moves the pointer.
 
+### `supportTickets/{ticketId}` and `supportTickets/{ticketId}/messages/{msgId}`
+
+In-app support conversations with the Trega team (commit 2).
+This is support communication only; buyer-seller chat does not
+exist in Trega. Written only by the support callables; the owner
+reads their own tickets and messages, admins read all
+(`firestore.rules`).
+
+| Field | Type | Notes |
+|---|---|---|
+| uid | string | ticket owner |
+| category | string | `order` \| `payment` \| `listing` \| `kyc` \| `account` \| `other` |
+| subject | string | 1 to 120 chars |
+| status | string | `open` (waiting on the team) \| `answered` (team replied last) \| `closed` |
+| orderId / listingId | string? | optional linked order (must be the caller's) or listing |
+| unreadForUser / unreadForAdmin | boolean | set by whichever side replied last; cleared on close |
+| createdAt / updatedAt / lastMessageAt | timestamp | |
+| closedAt / closedBy | timestamp? / string? | `admin` or `user` |
+
+Message fields: `from` (the uid, or `admin`), `fromUid`, `text`
+(1 to 2000 chars, optional when a photo carries the message),
+`photoUrl?`, `createdAt`. Photo flow: the ticket is created
+first, the client uploads to `supportMedia/{ticketId}/` in
+Storage, then a reply attaches the URL; the callable accepts a
+photo URL only when its path sits under that ticket's prefix.
+Closed tickets refuse replies. An admin reply or close notifies
+the owner with type `support_reply` and `data.ticketId`.
+
+### `adminAlerts/{alertId}`
+
+Operational alerts from the hourly `opsAlertSweep` (commit 2).
+There is no mail path in Cloud Functions (no nodemailer,
+mailgun, sendgrid or Trigger Email extension), so alerts surface
+in the admin panel only. Admin read, callable-only writes
+(`ackAdminAlert`).
+
+| Field | Type | Notes |
+|---|---|---|
+| type | string | `shipment_failed` \| `payment_stuck` \| `webhook_silent` \| `dispute_ageing` \| `referral_fraud` |
+| severity | string | `high` \| `medium` |
+| refId | string | the order, dispute, payout or referral id the alert is about |
+| message | string | plain-language summary for the admin |
+| status | string | `open` \| `acknowledged` |
+| dedupeKey | string | `${type}:${refId}`; one open alert per key, later sweeps refresh `lastSeenAt` and `message` instead of duplicating |
+| createdAt / lastSeenAt | timestamp | |
+| acknowledgedAt / acknowledgedBy | timestamp? / string? | set by `ackAdminAlert` |
+
+Sweep checks (single-field queries, in-code filters): shipment
+booking failed over 1 hour ago (age from the `shipment_failed`
+status-history entry, falling back to `paidAt`); orders still
+`placed` and unpaid over 2 hours past `paymentDeadline` (the
+expiry sweep should have cancelled them); paid orders over 1
+hour old still `placed` with no `shipmentStatus` at all (the
+webhook-silent heuristic: `awaiting_parcel` and `manual` count
+as progress); disputes open over 48 hours; referral payouts
+held with fraud flags; blocked referrals carrying fraud flags.
+Acknowledging closes the dedupe window, so a problem that
+persists raises a fresh alert on the next sweep.
+
+### `metricsCounters/global`
+
+Maintained dashboard counters (commit 2), one doc. Admin read,
+function-only writes. Counters move with `FieldValue.increment`
+in the same batches that flip the underlying state:
+
+| Field | Notes |
+|---|---|
+| listingsLive / listingsPending | adjusted on every listing status flip by the `onListingUpdate` trigger diff (publish checks, review, bans, price routing, sold flips, serial rechecks) and on the delete paths |
+| offersTotal | incremented by `placeBid` |
+| ordersByStatus | map keyed by order status; `acceptBid` counts the new order as `placed`, the orders update trigger counts every later transition |
+| gmvPaid | sum of `amount` for completed sales, counted once in `applyPaymentSuccess` behind the `metricsCounted` marker; late payments on cancelled orders are excluded (manual refund pending) |
+| disputesTotal / disputesOpen | `fileDispute` / `resolveDispute` |
+| settlementsPendingTotal | sum of `sellerPayout` over eligible unpaid settlements; added on eligible flips, removed when a dispute holds an eligible settlement or the admin marks it paid |
+| settlementsPaidTotal | sum of `sellerPayout` over paid settlements, including the legacy mark-paid path |
+| recomputedAt / recomputeTruncated / recomputeScanned | set by `recomputeMetrics` |
+
+Counters can drift (account deletion removes listings and
+orders outside these paths). `recomputeMetrics` (admin) rebuilds
+every counter from bounded scans (2000 docs per collection,
+`count()` aggregation for bids with a bounded fallback) and
+reports truncation honestly; the dashboard labels the numbers
+as all-time maintained counters with the recompute time.
+
+### `referrals/{inviteeUid}`
+
+Referral attribution and reward state (commit 2). The doc id is
+the invitee uid, which enforces one reward per invited account.
+Written only by the referral callables and the hourly reward
+sweep; either party or an admin may read.
+
+| Field | Type | Notes |
+|---|---|---|
+| referrerUid / inviteeUid | string | |
+| code | string | the code used |
+| status | string | `attributed` \| `ordered` (invitee has a paid qualifying order that has not cleared) \| `rewarded` \| `rewarded_invitee_only` (invitee paid, referrer at cap) \| `blocked` |
+| blockReason | string? | `duplicate_identity` \| `self_referral` \| `banned` \| `account_missing` |
+| fraudFlags | string[] | admin-visible flags, e.g. `duplicate_identity`, `self_referral`; empty when clean |
+| inviteePhoneHash | string? | sha256 of the invitee phone with the `trega-phone:` prefix, the identity dedupe key |
+| qualifyingOrderId | string? | the order that earned the reward |
+| referrerCapped | boolean? | true when the reward landed as `rewarded_invitee_only` |
+| createdAt / rewardedAt / blockedAt | timestamp? | |
+
+Reward rule: the invitee's first order with agreed price at
+least Rs 500 whose settlement is `eligible` or `paid` and which
+is not dispute-refunded (`refundStatus` refunded or an open
+dispute disqualifies). Eligible or paid means delivered, the 72
+hour support window closed, and no open dispute. The hourly
+`processReferralRewards` sweep scans `attributed` and `ordered`
+referrals (bounded 200), re-checks bans and identity matches,
+marks `ordered` when a qualifying order is paid but not yet
+cleared, and creates the payouts on qualification.
+
+Anti-abuse, enforced server-side: attribution only when
+`referredBy` is unset and the account is at most 7 days old;
+self-referral refused on same account, same phone hash, or same
+Aadhaar fingerprint (`kycVerifications`), checked at attribution
+and again in the sweep because KYC can land after signup; a
+phone identity already rewarded on another account blocks with
+`duplicate_identity` and a fraud flag, and never consumes a
+referrer cap slot; banned accounts on either side earn nothing.
+Referrer cap: at most `flags.referralRewardCap` rewards per
+referrer (default 10, at most Rs 1,000). The counter
+`users.referralRewardsEarned` increments in the same transaction
+that creates the referrer payout, so concurrent qualifications
+cannot both take the last slot. The 11th qualifying invite
+creates only the invitee payout and marks the referral
+`rewarded_invitee_only`; the invitee's own Rs 100 is never
+capped by the referrer cap. With `flags.referralProgram` off,
+attribution still works and the sweep creates no payouts.
+
+### `referralPayouts/{payoutId}`
+
+Rs 100 UPI payout records, ids `{inviteeUid}_referrer` and
+`{inviteeUid}_invitee` so the sweep is idempotent. Owners read
+their own, admins read all; a UPI ID is never readable by
+another user.
+
+| Field | Type | Notes |
+|---|---|---|
+| uid | string | payout owner |
+| referralId | string | the invitee uid (referrals doc id) |
+| orderId | string | qualifying order |
+| role | string | `referrer` \| `invitee` |
+| amount | number | 100 |
+| upiId | string? | normalized lowercase; reused from `users/{uid}/private/payout` when saved, else added via `submitPayoutUpi` |
+| status | string | `pending_details` (no UPI yet, or held by a fraud flag) \| `ready` \| `paid` \| `rejected` |
+| fraudFlags | string[] | `duplicate_upi` when another user already holds this UPI ID on a ready or paid payout; the payout stays `pending_details` until an admin pays it after review or rejects it |
+| rejectReason | string? | admin reason, shown to the user |
+| createdAt / readyAt / paidAt | timestamp? | |
+| utr | string? | UPI reference recorded by `markReferralPayoutPaid` |
+| paidBy / rejectedBy | string? | admin uid |
+
+The transfer itself is a manual UPI payment by the team;
+`markReferralPayoutPaid` is the record, mirroring settlement
+payout conventions. Copy promises payment "after admin
+verification" only, never instantly. `submitPayoutUpi` validates
+a loose `name@bank` shape, re-checks the duplicate-UPI guard,
+and optionally saves the ID to the private payout doc when the
+user consents (`saveForReuse`).
+
+### `referralCodes/{code}`
+
+Code claim docs `{uid, createdAt}` that make referral codes
+unique; claimed in a transaction by `getReferralInfo`.
+Functions only, no client reads or writes.
+
 ### `kycVerifications/{uid}`
 | Field | Type | Notes |
 |---|---|---|
@@ -582,10 +774,10 @@ Never store `photo_link` / XML blobs here.
 | Field | Type | Notes |
 |---|---|---|
 | title / body | string | |
-| type | string | `bid_received` \| `outbid` \| `bid_accepted` \| `bid_rejected` \| `listing_flagged` \| `kyc_verified` \| `kyc_rejected` \| `order_update` \| `shipment_update` \| `payment_received` \| `fulfillment_update` \| `dispute_filed` \| `dispute_resolved` \| `settlement_paid` \| `acceptance_expired` \| `price_drop` \| `saved_search_match` \| `rating_received` \| `delivery_confirmed` \| `delivery_confirm_needed` \| `parcel_info_received` \| `shipment_booked` \| `picked_up` \| `out_for_delivery` \| `support_window_ending` \| `settlement_eligible` \| legacy `bid`/`order`/`listing` |
+| type | string | `bid_received` \| `outbid` \| `bid_accepted` \| `bid_rejected` \| `listing_flagged` \| `kyc_verified` \| `kyc_rejected` \| `order_update` \| `shipment_update` \| `payment_received` \| `fulfillment_update` \| `dispute_filed` \| `dispute_resolved` \| `settlement_paid` \| `acceptance_expired` \| `price_drop` \| `saved_search_match` \| `rating_received` \| `delivery_confirmed` \| `delivery_confirm_needed` \| `parcel_info_received` \| `shipment_booked` \| `picked_up` \| `out_for_delivery` \| `support_window_ending` \| `settlement_eligible` \| `support_reply` \| `referral_reward_ready` \| `referral_payout_paid` \| `referral_payout_rejected` \| legacy `bid`/`order`/`listing` |
 | read | boolean | clients may only flip this (see `firestore.rules`) |
 | createdAt | timestamp | |
-| data | map | deep-link payload the app opens on tap: `listingId` / `bidId` / `orderId` (only the relevant keys are set) |
+| data | map | deep-link payload the app opens on tap: `listingId` / `bidId` / `orderId` / `ticketId` / `payoutId` (only the relevant keys are set) |
 | pushSent | boolean | set by the `onNotificationCreate` trigger when it claims FCM delivery; stops a trigger redelivery from double-sending the push |
 
 Push delivery is async (perf fix, 2026-11-13): callables only write the
@@ -643,6 +835,20 @@ Writers (feature build 2026-12-19):
   `shipment_booked`, `picked_up`, `out_for_delivery`,
   `support_window_ending` (once, 48h into the support window) and
   `settlement_eligible` (when a payout becomes payable).
+
+Writers (commit 2, 2026-12-19):
+- `replySupportTicket` / `closeSupportTicket` (admin side) →
+  `support_reply` to the ticket owner, `data.ticketId` deep-links
+  to the ticket thread.
+- `processReferralRewards` → `referral_reward_ready` to each
+  payout owner ("Add your UPI ID to receive your Rs 100" while
+  `pending_details`, the ready wording when a saved UPI applies),
+  `data.payoutId`.
+- `markReferralPayoutPaid` → `referral_payout_paid` with the UTR;
+  `rejectReferralPayout` → `referral_payout_rejected` with the
+  reason. A capped referrer gets no reward notification for the
+  invite that crossed the cap; the app shows the limit from
+  `getReferralInfo` progress instead.
 
 Writers (in `trega_functions/src/shiprocket.ts`):
 - `onOrderPaid` trigger → `parcel_info_needed` to the seller on
@@ -821,7 +1027,8 @@ Safety, ratings and alerts (feature build 2026-12-19, `safety.ts`,
 - `editListingPrice({listingId, price})`, seller only, listing `live`
   or `pending`, price at or above the floor. Sets `price`,
   `previousPrice`, `priceUpdatedAt`; re-runs price sanity (a
-  triggered check sends a live listing back to `pending`); refreshes
+  triggered check sends a live listing back to `pending`); recomputes
+  `rankScore`; refreshes
   `categoryStats`; notifies `likedBy` favouriters with `price_drop`
   on a drop while the listing stays live. Rate tier `listingEdit`.
   Direct client price writes are blocked in rules.
@@ -843,8 +1050,9 @@ Safety, ratings and alerts (feature build 2026-12-19, `safety.ts`,
 - `submitRating({orderId, stars, text?})`, buyer or seller of a
   delivered order (`deliveredAt` set or status `delivered`), one
   rating per side, refused while `flags.ratingsEnabled` is off.
-  Updates the ratee aggregates transactionally and notifies them
-  (`rating_received`). Rate tier `ratings`.
+  Updates the ratee aggregates transactionally, notifies them
+  (`rating_received`), and recomputes `rankScore` for the ratee
+  seller's live listings. Rate tier `ratings`.
 - `saveSearch({query?, categoryId?, maxPrice?, city?})` and
   `deleteSavedSearch({searchId})`, owner only, cap 10 saved searches
   per user. Rate tier `savedSearches`.
@@ -857,6 +1065,46 @@ Safety, ratings and alerts (feature build 2026-12-19, `safety.ts`,
   active phone-hash bans; `verifyAadhaarOtp` refuses active
   fingerprint bans before the provider call. `placeBid` and
   `acceptBid` refuse banned callers.
+
+Support, ops, metrics and referrals (commit 2, 2026-12-19,
+`support.ts`, `opsAlerts.ts`, `metrics.ts`, `referrals.ts`):
+
+- `createSupportTicket({category, subject, text, orderId?,
+  listingId?})` creates the ticket plus its first message and
+  returns the id for the photo upload step. Rate tier `support`
+  (10/h). `replySupportTicket({ticketId, text?, photoUrl?})`,
+  owner or admin; admin replies set `answered` and notify
+  (`support_reply`), user replies set `open`. Photo URLs must sit
+  under `supportMedia/{ticketId}/`. `closeSupportTicket({ticketId})`,
+  owner or admin, idempotent.
+- `opsAlertSweep` (hourly schedule) writes `adminAlerts` per the
+  checks under `adminAlerts/{alertId}` above.
+  `ackAdminAlert({alertId})` (admin) acknowledges one. Rate tier
+  `adminOps`.
+- `recomputeMetrics()` (admin) rebuilds `metricsCounters/global`
+  from bounded scans and returns the counters plus a truncation
+  flag. Rate tier `adminOps`.
+- `getReferralInfo()` returns the caller's code (generated and
+  claimed lazily), program state, invite counts, and cap
+  progress (`referralRewardsEarned`, `referralRewardCap`,
+  `referralCapReached`). `attributeReferral({code})` applies a
+  code inside the 7-day first-login window with the self-referral
+  and duplicate-identity guards. `submitPayoutUpi({payoutId,
+  upiId, saveForReuse?})` readies the caller's payout unless the
+  duplicate-UPI guard holds it. Rate tier `referrals` (30/h).
+- `markReferralPayoutPaid({payoutId, utr})` and
+  `rejectReferralPayout({payoutId, reason})` (admin) record the
+  manual UPI transfer outcome and notify the owner. A payout
+  held by the duplicate-UPI flag may be marked paid after review;
+  a payout with no UPI ID cannot. Rate tier `adminOps`.
+- `processReferralRewards` (hourly schedule) runs the reward
+  sweep described under `referrals/{inviteeUid}` above,
+  including the referrer cap.
+- `listingPage` also serves referral landing pages at
+  `/r/{code}` (canonical `https://trega.in/r/{code}`): the reward
+  condition in plain words, a `trega://referral/{code}` app deep
+  link, and the Play link. Unknown codes render the invalid-link
+  variant with a 404.
 
 Account (`trega_functions/src/account.ts`):
 
@@ -935,6 +1183,10 @@ anything that is not a real image, or a real MP4/QuickTime under
 `listingMedia/`.
 `avatars/{uid}.jpg`, profile pictures.
 `disputeEvidence/{orderId}/{filename}`, report evidence photos.
+`supportMedia/{ticketId}/{filename}`, support ticket photos.
+Ticket-owner writes (ticket lookup in `storage.rules`), images
+under 10 MB, owner and admin reads; `validateUpload` sniffs the
+magic bytes the same way as listing media.
 
 ## Composite indexes (`firestore.indexes.json`, deployed with `firebase deploy`)
 
@@ -957,4 +1209,14 @@ above; ratings read by `rateeUid` and sort in code; saved searches
 match by `categoryId` (including explicit null); ban lookups query
 `bannedIdentities` by `phoneHash`, `aadhaarFingerprint` or `uid`;
 `serialIndex` is a doc-id lookup.
+
+Commit 2 also adds no composite indexes: the ops sweep queries
+orders by `shipmentStatus`, `status` or `paymentStatus` and
+disputes by `status`, filtering ages in code; alert dedupe
+queries `adminAlerts` by `dedupeKey`; the referral sweep queries
+`referrals` by `status` (an `in` list on one field), orders by
+`buyerId`, duplicate-identity lookups by `inviteePhoneHash`, and
+the duplicate-UPI guard by `upiId`, all with in-code status
+filters; `referralCodes` is a doc-id lookup; support tickets
+list by `uid` client-side under the owner read rule.
 

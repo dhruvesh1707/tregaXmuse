@@ -22,6 +22,7 @@ Future<void> showFullScreenPhoto(BuildContext context, String imageUrl) {
                 child: TregaNetworkImage(
                   imageUrl: imageUrl,
                   fit: BoxFit.contain,
+                  semanticLabel: 'Photo, pinch to zoom',
                   placeholder: (_, __) => const Center(
                     child:
                         CircularProgressIndicator(color: Colors.white70),
@@ -43,6 +44,7 @@ Future<void> showFullScreenPhoto(BuildContext context, String imageUrl) {
             left: 8,
             child: IconButton(
               icon: const Icon(Icons.close, color: Colors.white, size: 28),
+              tooltip: 'Close photo',
               onPressed: () => Navigator.of(dialogContext).pop(),
             ),
           ),

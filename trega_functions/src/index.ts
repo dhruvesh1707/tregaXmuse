@@ -93,6 +93,21 @@ import {
   listingPageHandler,
   listingsSitemapHandler,
 } from "./listingPage";
+import {
+  closeSupportTicketHandler,
+  createSupportTicketHandler,
+  replySupportTicketHandler,
+} from "./support";
+import { ackAdminAlertHandler, opsAlertSweepHandler } from "./opsAlerts";
+import { recomputeMetricsHandler } from "./metrics";
+import {
+  attributeReferralHandler,
+  getReferralInfoHandler,
+  markReferralPayoutPaidHandler,
+  processReferralRewardsHandler,
+  rejectReferralPayoutHandler,
+  submitPayoutUpiHandler,
+} from "./referrals";
 import { checkUploadedImage } from "./storageCheck";
 
 admin.initializeApp();
@@ -786,3 +801,140 @@ export const listingPage = onRequest(async (req, res) => {
 export const listingsSitemap = onRequest(async (_req, res) => {
   await listingsSitemapHandler(res);
 });
+
+// ------------------------------------------------------- Support -------
+// In-app support tickets (commit 2): users talk to the Trega team,
+// never to each other. Photos upload to supportMedia/{ticketId}/
+// after creation and attach through a reply.
+
+export const createSupportTicket = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("support", { uid, ip: ipOf(request) });
+  return createSupportTicketHandler(uid, {
+    category: request.data?.category,
+    subject: request.data?.subject,
+    text: request.data?.text,
+    orderId: request.data?.orderId,
+    listingId: request.data?.listingId,
+  });
+});
+
+export const replySupportTicket = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("support", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return replySupportTicketHandler(uid, isAdmin, {
+    ticketId: request.data?.ticketId,
+    text: request.data?.text,
+    photoUrl: request.data?.photoUrl,
+  });
+});
+
+export const closeSupportTicket = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("support", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return closeSupportTicketHandler(uid, isAdmin, {
+    ticketId: request.data?.ticketId,
+  });
+});
+
+// ------------------------------------------------------- Ops alerts ----
+// Hourly sweep for stuck orders, ageing disputes and flagged
+// referral payouts. Alerts land in adminAlerts for the admin
+// panel; there is no mail path in Cloud Functions.
+
+export const opsAlertSweep = onSchedule(
+  {
+    schedule: "every 60 minutes",
+    region: "asia-south1",
+  },
+  async () => {
+    const { raised } = await opsAlertSweepHandler();
+    logger.info("opsAlertSweep: raised alerts", { raised });
+  }
+);
+
+export const ackAdminAlert = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return ackAdminAlertHandler(isAdmin, uid, {
+    alertId: request.data?.alertId,
+  });
+});
+
+// ------------------------------------------------------- Metrics -------
+// Maintained counters live in metricsCounters/global; this admin
+// callable rebuilds them from bounded scans when they drift.
+
+export const recomputeMetrics = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return recomputeMetricsHandler(isAdmin);
+});
+
+// ------------------------------------------------------- Referrals -----
+// Rs 100 UPI rewards for referrer and invitee after the invitee's
+// first qualifying order clears (see referrals.ts). The referrer
+// side is capped by flags.referralRewardCap (default 10).
+
+export const getReferralInfo = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("referrals", { uid, ip: ipOf(request) });
+  return getReferralInfoHandler(uid);
+});
+
+export const attributeReferral = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("referrals", { uid, ip: ipOf(request) });
+  return attributeReferralHandler(uid, { code: request.data?.code });
+});
+
+export const submitPayoutUpi = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("referrals", { uid, ip: ipOf(request) });
+  return submitPayoutUpiHandler(uid, {
+    payoutId: request.data?.payoutId,
+    upiId: request.data?.upiId,
+    saveForReuse: request.data?.saveForReuse,
+  });
+});
+
+export const markReferralPayoutPaid = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return markReferralPayoutPaidHandler(isAdmin, uid, {
+    payoutId: request.data?.payoutId,
+    utr: request.data?.utr,
+  });
+});
+
+export const rejectReferralPayout = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return rejectReferralPayoutHandler(isAdmin, uid, {
+    payoutId: request.data?.payoutId,
+    reason: request.data?.reason,
+  });
+});
+
+/**
+ * Hourly: reward referrals whose invitee completed a qualifying
+ * first order (settlement eligible or paid, Rs 500 or more, not
+ * dispute-refunded). Creates the UPI payout records; the transfers
+ * themselves are manual admin payments.
+ */
+export const processReferralRewards = onSchedule(
+  {
+    schedule: "every 60 minutes",
+    region: "asia-south1",
+  },
+  async () => {
+    const result = await processReferralRewardsHandler();
+    logger.info("processReferralRewards: sweep finished", result);
+  }
+);

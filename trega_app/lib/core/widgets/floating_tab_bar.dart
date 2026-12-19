@@ -103,11 +103,17 @@ class _TabButton extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     // Pressable composes with the inner GestureDetector: it only scales
     // + haptics, so the existing onTap still fires unchanged.
-    return Pressable(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Column(
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: Pressable(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           AnimatedContainer(
@@ -142,6 +148,8 @@ class _TabButton extends StatelessWidget {
             ),
           ),
         ],
+            ),
+          ),
         ),
       ),
     );
@@ -175,11 +183,17 @@ class _SellTabButton extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     // Pressable composes with the inner GestureDetector: it only scales
     // + haptics, so the existing onTap still fires unchanged.
-    return Pressable(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Stack(
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: Pressable(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Stack(
           clipBehavior: Clip.none,
           alignment: Alignment.topCenter,
           children: [
@@ -219,6 +233,8 @@ class _SellTabButton extends StatelessWidget {
               ),
             ),
           ],
+            ),
+          ),
         ),
       ),
     );

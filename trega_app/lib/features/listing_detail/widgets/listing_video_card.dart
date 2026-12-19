@@ -136,22 +136,34 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
                 if (ready)
                   VideoPlayer(controller)
                 else if (poster != null && poster.isNotEmpty)
-                  CachedNetworkImage(
+                  // Decorative: the play button label carries
+                  // the meaning.
+                  ExcludeSemantics(
+                    child: CachedNetworkImage(
                     imageUrl: poster,
                     fit: BoxFit.cover,
                     placeholder: (context, url) =>
                         Container(color: AppColors.tileBackground),
                     errorWidget: (context, url, error) =>
                         Container(color: AppColors.tileBackground),
+                    ),
                   )
                 else
                   Container(color: AppColors.espresso),
-                // Tap anywhere toggles play and pause.
+                // Tap anywhere toggles play and pause. The
+                // whole surface is the button for screen
+                // readers, labelled by state.
                 Positioned.fill(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _play,
-                    child: const SizedBox.expand(),
+                  child: Semantics(
+                    button: true,
+                    label: playing
+                        ? 'Pause video'
+                        : (_starting ? 'Loading video' : 'Play video'),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _play,
+                      child: const SizedBox.expand(),
+                    ),
                   ),
                 ),
                 if (!playing)
@@ -231,7 +243,12 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
                               const Spacer(),
                               // The vendored Phosphor set has no speaker
                               // glyph, so mute is a labeled pill.
-                              TextButton(
+                              Semantics(
+                                button: true,
+                                label: _muted
+                                    ? 'Unmute video'
+                                    : 'Mute video',
+                                child: TextButton(
                                 onPressed: _toggleMute,
                                 style: TextButton.styleFrom(
                                   backgroundColor:
@@ -243,6 +260,7 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
                                   ),
                                 ),
                                 child: Text(_muted ? 'Unmute' : 'Mute'),
+                                ),
                               ),
                             ],
                           ),

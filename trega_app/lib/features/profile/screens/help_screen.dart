@@ -1,6 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import '../../../core/firebase/firebase_providers.dart';
+import '../../auth/screens/phone_auth_screen.dart';
+import '../../support/screens/support_new_ticket_screen.dart';
+import '../../support/screens/support_tickets_screen.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_gradients.dart';
@@ -10,7 +16,8 @@ import '../../../core/widgets/trega_app_bar.dart';
 import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/trega_toast.dart';
 
-/// Help centre: how Trega works, section by section, plus support.
+/// Help centre: how Trega works, section by section, plus
+/// in-app support tickets (email stays as a fallback).
 ///
 /// Support inbox, matches the Contact page (contact@trega.in).
 ///
@@ -19,7 +26,7 @@ import '../../../core/widgets/trega_toast.dart';
 /// Profile). [focusOffers] opens with the offers section first
 /// (the seller checklist step). The named route builds the plain
 /// screen; focused opens push this widget directly.
-class HelpScreen extends StatelessWidget {
+class HelpScreen extends ConsumerWidget {
   static const String routeName = '/profile/help';
 
   static const _supportEmail = 'contact@trega.in';
@@ -51,8 +58,50 @@ class HelpScreen extends StatelessWidget {
     }
   }
 
+  /// Support tickets need an account (the thread is tied to
+  /// the user). Signed-out taps explain and route to sign-in
+  /// instead of failing silently.
+  Future<void> _openSupport(BuildContext context, WidgetRef ref) async {
+    if (ref.read(currentUidProvider) == null) {
+      await showTregaToast(
+        context,
+        'Sign in first, then your support conversation stays '
+        'with your account.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      if (!context.mounted) return;
+      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SupportNewTicketScreen(),
+      ),
+    );
+  }
+
+  Future<void> _openTickets(BuildContext context, WidgetRef ref) async {
+    if (ref.read(currentUidProvider) == null) {
+      await showTregaToast(
+        context,
+        'Sign in first to see your support tickets.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      if (!context.mounted) return;
+      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SupportTicketsScreen(),
+      ),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final textTheme = Theme.of(context).textTheme;
     final sections = <Widget>[
       const _SectionLabel('How offers work'),
@@ -294,7 +343,103 @@ class HelpScreen extends StatelessWidget {
           ],
           ...sections,
           const SizedBox(height: 8),
-          // Contact card
+          // In-app support: the primary path. Replies land in
+          // the ticket thread and notify the user.
+          Container(
+            decoration: BoxDecoration(
+              // NOTE: not const, Border.all has no const constructor.
+              borderRadius: BorderRadius.circular(24),
+              color: AppColors.surface,
+              border: Border.all(color: AppColors.divider),
+              boxShadow: AppShadows.soft,
+            ),
+            child: ListTile(
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              leading: Container(
+                width: 48,
+                height: 48,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: AppColors.primary,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Icon(PhosphorIconsRegular.headset,
+                    color: Colors.white, size: 24),
+              ),
+              title: Text(
+                'Contact support',
+                style: textTheme.titleSmall,
+              ),
+              subtitle: Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  'Message the Trega team in the app. We reply '
+                  'inside your ticket.',
+                  style: textTheme.bodySmall,
+                ),
+              ),
+              trailing: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: BoxDecoration(
+                  color: AppColors.primarySoft,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  'Message us',
+                  style: textTheme.labelSmall?.copyWith(
+                    color: AppColors.primaryDark,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              onTap: () => _openSupport(context, ref),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            decoration: BoxDecoration(
+              // NOTE: not const, Border.all has no const constructor.
+              borderRadius: BorderRadius.circular(24),
+              color: AppColors.surface,
+              border: Border.all(color: AppColors.divider),
+              boxShadow: AppShadows.soft,
+            ),
+            child: ListTile(
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              leading: Container(
+                width: 48,
+                height: 48,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: AppColors.primarySoft,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Icon(PhosphorIconsRegular.envelope,
+                    color: AppColors.primary, size: 24),
+              ),
+              title: Text(
+                'My support tickets',
+                style: textTheme.titleSmall,
+              ),
+              subtitle: Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  'See replies and continue a conversation.',
+                  style: textTheme.bodySmall,
+                ),
+              ),
+              trailing: const Icon(
+                PhosphorIconsRegular.caretRight,
+                color: AppColors.textSecondary,
+              ),
+              onTap: () => _openTickets(context, ref),
+            ),
+          ),
+          const SizedBox(height: 10),
+          // Email fallback card
           Container(
             decoration: BoxDecoration(
               // NOTE: not const, Border.all has no const constructor.
@@ -358,8 +503,50 @@ class HelpScreen extends StatelessWidget {
 class SafetyExplainerSection extends StatelessWidget {
   const SafetyExplainerSection({super.key});
 
+  /// Support tickets need an account (the thread is tied to
+  /// the user). Signed-out taps explain and route to sign-in
+  /// instead of failing silently.
+  Future<void> _openSupport(BuildContext context, WidgetRef ref) async {
+    if (ref.read(currentUidProvider) == null) {
+      await showTregaToast(
+        context,
+        'Sign in first, then your support conversation stays '
+        'with your account.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      if (!context.mounted) return;
+      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SupportNewTicketScreen(),
+      ),
+    );
+  }
+
+  Future<void> _openTickets(BuildContext context, WidgetRef ref) async {
+    if (ref.read(currentUidProvider) == null) {
+      await showTregaToast(
+        context,
+        'Sign in first to see your support tickets.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      if (!context.mounted) return;
+      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SupportTicketsScreen(),
+      ),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final textTheme = Theme.of(context).textTheme;
     const points = <(IconData, String, String)>[
       (
@@ -480,8 +667,50 @@ class _FaqTile extends StatelessWidget {
   const _FaqTile(
       {required this.question, required this.answer, this.index = 0});
 
+  /// Support tickets need an account (the thread is tied to
+  /// the user). Signed-out taps explain and route to sign-in
+  /// instead of failing silently.
+  Future<void> _openSupport(BuildContext context, WidgetRef ref) async {
+    if (ref.read(currentUidProvider) == null) {
+      await showTregaToast(
+        context,
+        'Sign in first, then your support conversation stays '
+        'with your account.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      if (!context.mounted) return;
+      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SupportNewTicketScreen(),
+      ),
+    );
+  }
+
+  Future<void> _openTickets(BuildContext context, WidgetRef ref) async {
+    if (ref.read(currentUidProvider) == null) {
+      await showTregaToast(
+        context,
+        'Sign in first to see your support tickets.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      if (!context.mounted) return;
+      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SupportTicketsScreen(),
+      ),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final textTheme = Theme.of(context).textTheme;
     return Entrance(
       index: index,

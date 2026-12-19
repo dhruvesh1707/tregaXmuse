@@ -422,7 +422,8 @@ class _MyListingsScreenState extends ConsumerState<MyListingsScreen> {
                                   onPressed: () => _confirmDelete(
                                       context, ref, listing,),
                                   tooltip: 'Delete listing',
-                                  visualDensity: VisualDensity.compact,
+                                  constraints: const BoxConstraints(
+                                      minWidth: 44, minHeight: 44),
                                   icon: const Icon(
                                     PhosphorIconsRegular.trash,
                                     color: AppColors.error,

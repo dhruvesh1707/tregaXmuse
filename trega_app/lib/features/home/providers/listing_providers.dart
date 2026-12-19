@@ -1,34 +1,142 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/firebase/firestore_service.dart';
 import '../../../core/models/category.dart';
 import '../../../core/models/listing.dart';
 import '../../../core/models/product.dart';
 import '../../../core/models/user.dart';
 
-/// Live marketplace feed with stale-while-revalidate local cache.
+/// Feed ordering. Recommended is the default: listings sort by
+/// the server-computed `rankScore`, highest first, with newest
+/// first among equals. Newest is plain chronological order.
 ///
-/// Shows the last-known listings instantly, even on a cold start, then
-/// refreshes from Firestore in the background. Every fresh snapshot is
-/// persisted to disk, so going back to the feed (or reopening the app)
-/// never flashes an empty state again.
+/// Sorting is client-side over the loaded pages. The feed query
+/// stays newest-first in Firestore (that is what the pagination
+/// cursor walks), and the sort reorders what is on the phone.
+/// Listings without a score yet (published before ranking
+/// shipped) count as 0, so a fresh unscored listing never jumps
+/// ahead of a scored one on the Recommended tab, and Newest
+/// always shows it first.
+enum FeedSort { recommended, newest }
+
+extension FeedSortLabel on FeedSort {
+  String get label => this == FeedSort.recommended ? 'Recommended' : 'Newest';
+}
+
+/// Sorts [listings] for display. Returns a new list; the input
+/// (usually a provider snapshot) is never mutated.
+List<Listing> sortListings(List<Listing> listings, FeedSort sort) {
+  final sorted = [...listings];
+  switch (sort) {
+    case FeedSort.newest:
+      sorted.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    case FeedSort.recommended:
+      sorted.sort((a, b) {
+        final byScore = (b.rankScore ?? 0).compareTo(a.rankScore ?? 0);
+        if (byScore != 0) return byScore;
+        return b.createdAt.compareTo(a.createdAt);
+      });
+  }
+  return sorted;
+}
+
+/// Home feed sort choice. Search and Category keep their own
+/// local choice, same pattern as [feedFilterProvider].
+final feedSortProvider = StateProvider<FeedSort>(
+  (ref) => FeedSort.recommended,
+);
+
+/// Page size for feed pagination. 24 cards is about twelve
+/// scroll screens of grid; deeper pages load on scroll.
+const int feedPageSize = 24;
+
+/// Paginated feed state: the listings loaded so far plus the
+/// load-more bookkeeping the UI renders (spinner, retry, end
+/// note). Filters and sorts apply over [listings] in memory;
+/// loading more widens the set they see.
+class FeedPageState {
+  final List<Listing> listings;
+  final bool hasMore;
+  final bool loadingMore;
+
+  /// Last load-more failure, rendered with a retry. Null when
+  /// the last attempt succeeded or none ran yet.
+  final Object? loadMoreError;
+
+  const FeedPageState({
+    required this.listings,
+    this.hasMore = true,
+    this.loadingMore = false,
+    this.loadMoreError,
+  });
+
+  FeedPageState copyWith({
+    List<Listing>? listings,
+    bool? hasMore,
+    bool? loadingMore,
+    Object? loadMoreError,
+    bool clearLoadMoreError = false,
+  }) {
+    return FeedPageState(
+      listings: listings ?? this.listings,
+      hasMore: hasMore ?? this.hasMore,
+      loadingMore: loadingMore ?? this.loadingMore,
+      loadMoreError:
+          clearLoadMoreError ? null : (loadMoreError ?? this.loadMoreError),
+    );
+  }
+}
+
+/// Live marketplace feed with stale-while-revalidate local cache
+/// and cursor pagination.
+///
+/// Page one is a live stream (limit [feedPageSize]); it shows
+/// the last-known listings instantly, even on a cold start, then
+/// refreshes from Firestore in the background. Deeper pages are
+/// one-off `startAfterDocument` reads appended on scroll, so a
+/// low-end phone decodes 24 cards at a time instead of the
+/// whole catalog. Every fresh first page is persisted to disk,
+/// so going back to the feed (or reopening the app) never
+/// flashes an empty state again.
 final liveListingsProvider =
-    AsyncNotifierProvider<LiveListingsNotifier, List<Listing>>(
+    AsyncNotifierProvider<LiveListingsNotifier, FeedPageState>(
   LiveListingsNotifier.new,
 );
 
-class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
+class LiveListingsNotifier extends AsyncNotifier<FeedPageState> {
   static const _cacheKey = 'trega_cache_live_listings_v1';
-  StreamSubscription<List<Listing>>? _sub;
+  StreamSubscription<ListingPage>? _sub;
+
+  /// Listings from the live first page, replaced on every
+  /// snapshot. Deeper pages live in [_extraPages] and survive
+  /// first-page refreshes, deduplicated by id.
+  List<Listing> _firstPage = const [];
+  List<Listing> _extraPages = const [];
+  DocumentSnapshot<Map<String, dynamic>>? _lastDoc;
+  bool _hasMore = true;
+  bool _loadingMore = false;
+  Object? _loadMoreError;
 
   @override
-  Future<List<Listing>> build() async {
+  Future<FeedPageState> build() async {
     // Never auto-dispose: the feed stays warm for the app's lifetime.
     ref.keepAlive();
+
+    // Fresh pagination on every (re)build, e.g. after a uid
+    // change: deeper pages from a previous session must not
+    // leak into the new one.
+    _firstPage = const [];
+    _extraPages = const [];
+    _lastDoc = null;
+    _hasMore = true;
+    _loadingMore = false;
+    _loadMoreError = null;
 
     final prefs = await SharedPreferences.getInstance();
     var seed = const <Listing>[];
@@ -46,27 +154,95 @@ class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
 
     final service = ref.watch(firestoreServiceProvider);
     final uid = ref.watch(currentUidProvider);
-    final stream = service.watchLiveListings(currentUid: uid);
+    final stream =
+        service.watchLiveListingsPage(currentUid: uid, limit: feedPageSize);
     _sub?.cancel();
     _sub = stream.listen(
-      (listings) {
-        state = AsyncData(listings);
-        unawaited(_persist(listings));
+      (page) {
+        _firstPage = page.listings;
+        if (_extraPages.isEmpty) {
+          _lastDoc = page.lastDoc;
+          _hasMore = page.listings.length >= feedPageSize;
+        }
+        _publish();
+        unawaited(_persist(page.listings));
       },
       onError: (Object e, StackTrace st) {
-        // Offline with a warm cache → keep showing it; without one,
-        // surface the error so the UI can render its error state.
-        if (seed.isEmpty) state = AsyncError(e, st);
+        // Offline with a warm cache: keep showing it; without
+        // one, surface the error so the UI can render its
+        // error state.
+        if (seed.isEmpty && _firstPage.isEmpty) {
+          state = AsyncError(e, st);
+        }
       },
     );
     ref.onDispose(() => _sub?.cancel());
 
-    if (seed.isNotEmpty) return seed;
-    // No cache yet: hold the loading state until the first live snapshot
-    // (Firestore serves its own disk cache first, so this stays fast).
+    if (seed.isNotEmpty) {
+      _firstPage = seed;
+      return _snapshot();
+    }
+    // No cache yet: hold the loading state until the first live
+    // snapshot (Firestore serves its own disk cache first, so
+    // this stays fast).
     final first = await stream.first;
-    unawaited(_persist(first));
-    return first;
+    _firstPage = first.listings;
+    _lastDoc = first.lastDoc;
+    _hasMore = first.listings.length >= feedPageSize;
+    unawaited(_persist(first.listings));
+    return _snapshot();
+  }
+
+  FeedPageState _snapshot() {
+    final seen = <String>{};
+    final merged = <Listing>[];
+    for (final listing in [..._firstPage, ..._extraPages]) {
+      if (seen.add(listing.id)) merged.add(listing);
+    }
+    return FeedPageState(
+      listings: merged,
+      hasMore: _hasMore,
+      loadingMore: _loadingMore,
+      loadMoreError: _loadMoreError,
+    );
+  }
+
+  void _publish() {
+    if (state.hasValue || state.isLoading) {
+      state = AsyncData(_snapshot());
+    }
+  }
+
+  /// Loads the next page after the current cursor. Safe to call
+  /// repeatedly: it no-ops while a load is running, at the end
+  /// of the feed, or before page one lands. Failures land in
+  /// [FeedPageState.loadMoreError] for the UI to render with a
+  /// retry; the loaded listings stay on screen.
+  Future<void> loadMore() async {
+    if (_loadingMore || !_hasMore || _lastDoc == null) return;
+    _loadingMore = true;
+    _loadMoreError = null;
+    _publish();
+    try {
+      final service = ref.read(firestoreServiceProvider);
+      final uid = ref.read(currentUidProvider);
+      final page = await service.fetchLiveListingsPage(
+        currentUid: uid,
+        // The cursor is the last document of the deepest page
+        // loaded so far.
+        startAfter: _lastDoc!,
+        limit: feedPageSize,
+      );
+      _extraPages = [..._extraPages, ...page.listings];
+      _lastDoc = page.lastDoc ?? _lastDoc;
+      _hasMore = page.listings.length >= feedPageSize;
+      _loadingMore = false;
+      _publish();
+    } catch (e) {
+      _loadingMore = false;
+      _loadMoreError = e;
+      _publish();
+    }
   }
 
   Future<void> _persist(List<Listing> listings) async {
@@ -94,6 +270,7 @@ class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
         'sellerId': l.seller.id,
         'price': l.price,
         'previousPrice': l.previousPrice,
+        'rankScore': l.rankScore,
         'serialMasked': l.serialMasked,
         'pickupLatApprox': l.pickupLatApprox,
         'pickupLngApprox': l.pickupLngApprox,
@@ -132,6 +309,7 @@ class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
       ),
       price: (j['price'] as num? ?? 0).toDouble(),
       previousPrice: (j['previousPrice'] as num?)?.toDouble(),
+      rankScore: (j['rankScore'] as num?)?.toDouble(),
       serialMasked: j['serialMasked'] as String?,
       pickupLatApprox: (j['pickupLatApprox'] as num?)?.toDouble(),
       pickupLngApprox: (j['pickupLngApprox'] as num?)?.toDouble(),
@@ -163,14 +341,110 @@ final listingDetailProvider =
       .watchListing(listingId, currentUid: uid);
 });
 
-/// Listings in one category.
+/// Listings in one category, paginated like the home feed:
+/// live first page plus `startAfterDocument` pages on scroll.
 final categoryListingsProvider =
-    StreamProvider.family<List<Listing>, String>((ref, categoryId) {
-  final uid = ref.watch(currentUidProvider);
-  return ref
-      .watch(firestoreServiceProvider)
-      .watchCategoryListings(categoryId, currentUid: uid);
-});
+    AsyncNotifierProvider.family<CategoryListingsNotifier, FeedPageState,
+        String>(
+  CategoryListingsNotifier.new,
+);
+
+class CategoryListingsNotifier
+    extends FamilyAsyncNotifier<FeedPageState, String> {
+  StreamSubscription<ListingPage>? _sub;
+  List<Listing> _firstPage = const [];
+  List<Listing> _extraPages = const [];
+  DocumentSnapshot<Map<String, dynamic>>? _lastDoc;
+  bool _hasMore = true;
+  bool _loadingMore = false;
+  Object? _loadMoreError;
+
+  @override
+  Future<FeedPageState> build(String categoryId) async {
+    _firstPage = const [];
+    _extraPages = const [];
+    _lastDoc = null;
+    _hasMore = true;
+    _loadingMore = false;
+    _loadMoreError = null;
+    final service = ref.watch(firestoreServiceProvider);
+    final uid = ref.watch(currentUidProvider);
+    final stream = service.watchCategoryListingsPage(
+      categoryId,
+      currentUid: uid,
+      limit: feedPageSize,
+    );
+    _sub?.cancel();
+    _sub = stream.listen(
+      (page) {
+        _firstPage = page.listings;
+        if (_extraPages.isEmpty) {
+          _lastDoc = page.lastDoc;
+          _hasMore = page.listings.length >= feedPageSize;
+        }
+        _publish();
+      },
+      onError: (Object e, StackTrace st) {
+        if (_firstPage.isEmpty) state = AsyncError(e, st);
+      },
+    );
+    ref.onDispose(() => _sub?.cancel());
+    final first = await stream.first;
+    _firstPage = first.listings;
+    _lastDoc = first.lastDoc;
+    _hasMore = first.listings.length >= feedPageSize;
+    return _snapshot();
+  }
+
+  FeedPageState _snapshot() {
+    final seen = <String>{};
+    final merged = <Listing>[];
+    for (final listing in [..._firstPage, ..._extraPages]) {
+      if (seen.add(listing.id)) merged.add(listing);
+    }
+    return FeedPageState(
+      listings: merged,
+      hasMore: _hasMore,
+      loadingMore: _loadingMore,
+      loadMoreError: _loadMoreError,
+    );
+  }
+
+  void _publish() {
+    if (state.hasValue || state.isLoading) {
+      state = AsyncData(_snapshot());
+    }
+  }
+
+  /// Loads the next category page. Same contract as the home
+  /// feed: no-op while loading or at the end, failures render
+  /// through [FeedPageState.loadMoreError].
+  Future<void> loadMore() async {
+    if (_loadingMore || !_hasMore || _lastDoc == null) return;
+    _loadingMore = true;
+    _loadMoreError = null;
+    _publish();
+    try {
+      final service = ref.read(firestoreServiceProvider);
+      final uid = ref.read(currentUidProvider);
+      final page = await service.fetchCategoryListingsPage(
+        arg,
+        currentUid: uid,
+        startAfter: _lastDoc!,
+        limit: feedPageSize,
+      );
+      _extraPages = [..._extraPages, ...page.listings];
+      _lastDoc = page.lastDoc ?? _lastDoc;
+      _hasMore = page.listings.length >= feedPageSize;
+      _loadingMore = false;
+      _publish();
+    } catch (e) {
+      _loadingMore = false;
+      _loadMoreError = e;
+      _publish();
+    }
+  }
+}
 
 /// Unread in-app notification count for the app-bar bell badge.
 ///
@@ -272,6 +546,21 @@ List<Listing> applyFeedFilter(List<Listing> listings, FeedFilter filter) {
 final feedFilterProvider = StateProvider<FeedFilter>(
   (ref) => const FeedFilter(),
 );
+
+/// Home grid contents: loaded pages, filtered, then sorted.
+///
+/// A derived provider, so the filter and sort run only when the
+/// feed, the filter, or the sort actually changes, never on
+/// every rebuild of the home screen. Null while the feed is
+/// still loading or in error; the screen reads those states
+/// from [liveListingsProvider] directly.
+final homeFeedListingsProvider = Provider<List<Listing>?>((ref) {
+  final feed = ref.watch(liveListingsProvider).valueOrNull;
+  if (feed == null) return null;
+  final filter = ref.watch(feedFilterProvider);
+  final sort = ref.watch(feedSortProvider);
+  return sortListings(applyFeedFilter(feed.listings, filter), sort);
+});
 
 /// Distinct cities present in a listing list, sorted, for the city
 /// filter chips. Derived from real feed data, never a hardcoded

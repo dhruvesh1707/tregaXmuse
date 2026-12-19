@@ -60,6 +60,7 @@ class TregaNetworkImage extends StatelessWidget {
     this.placeholder,
     this.errorWidget,
     this.imageBuilder,
+    this.semanticLabel,
   });
 
   final String imageUrl;
@@ -71,6 +72,11 @@ class TregaNetworkImage extends StatelessWidget {
   final Widget Function(BuildContext, String)? placeholder;
   final Widget Function(BuildContext, String, Object)? errorWidget;
   final Widget Function(BuildContext, ImageProvider)? imageBuilder;
+
+  /// Spoken description for screen readers. Null leaves the
+  /// image unlabelled, right for decorative images whose
+  /// meaning the surrounding text already carries.
+  final String? semanticLabel;
 
   Widget _error(BuildContext context, Object error) {
     return errorWidget?.call(context, imageUrl, error) ??
@@ -114,7 +120,7 @@ class TregaNetworkImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return CachedNetworkImage(
+    final image = CachedNetworkImage(
       imageUrl: imageUrl,
       fit: fit,
       width: width,
@@ -124,6 +130,13 @@ class TregaNetworkImage extends StatelessWidget {
       imageBuilder: imageBuilder,
       placeholder: placeholder,
       errorWidget: (context, url, error) => _fallback(context, error),
+    );
+    final label = semanticLabel;
+    if (label == null) return image;
+    return Semantics(
+      image: true,
+      label: label,
+      child: ExcludeSemantics(child: image),
     );
   }
 }

@@ -41,6 +41,13 @@ export const NotificationType = {
   outForDelivery: "out_for_delivery",
   supportWindowEnding: "support_window_ending",
   settlementEligible: "settlement_eligible",
+  // Commit 2 (2026-12-19): support tickets and the referral UPI
+  // program. Deep links: support_reply carries data.ticketId, the
+  // referral types carry data.payoutId.
+  supportReply: "support_reply",
+  referralRewardReady: "referral_reward_ready",
+  referralPayoutPaid: "referral_payout_paid",
+  referralPayoutRejected: "referral_payout_rejected",
 } as const;
 
 /** Queues one inbox notification on a write batch. The matching FCM
@@ -55,7 +62,13 @@ export function queueNotification(
     title: string;
     body: string;
     /** Deep-link payload, the app opens the matching screen on tap. */
-    data?: { listingId?: string; bidId?: string; orderId?: string };
+    data?: {
+      listingId?: string;
+      bidId?: string;
+      orderId?: string;
+      ticketId?: string;
+      payoutId?: string;
+    };
   }
 ): void {
   batch.set(

@@ -43,6 +43,17 @@ class SearchScreen extends ConsumerStatefulWidget {
 class _SearchScreenState extends ConsumerState<SearchScreen> {
   late final TextEditingController _controller;
   late FeedFilter _filter;
+  FeedSort _sort = FeedSort.recommended;
+
+  /// Memoized results: filtering builds a lowercase haystack
+  /// per listing, so it reruns only when the loaded listings,
+  /// the query, the filter, or the sort actually changes,
+  /// never on an unrelated rebuild.
+  List<Listing>? _cachedSource;
+  String _cachedQuery = '';
+  FeedFilter? _cachedFilter;
+  FeedSort? _cachedSort;
+  List<Listing> _cachedResults = const [];
 
   @override
   void initState() {
@@ -57,15 +68,31 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     super.dispose();
   }
 
+  /// Search runs over the loaded feed pages. Loading more
+  /// widens the set searched; the footer says so and offers
+  /// the next page.
   List<Listing> _applyFilters(List<Listing> listings) {
     final q = _controller.text.trim().toLowerCase();
+    if (identical(listings, _cachedSource) &&
+        q == _cachedQuery &&
+        _filter == _cachedFilter &&
+        _sort == _cachedSort) {
+      return _cachedResults;
+    }
     final byFilter = applyFeedFilter(listings, _filter);
-    if (q.isEmpty) return byFilter;
-    return byFilter.where((l) {
-      final haystack =
-          '${l.product.title} ${l.product.description}'.toLowerCase();
-      return haystack.contains(q);
-    }).toList();
+    final matched = q.isEmpty
+        ? byFilter
+        : byFilter.where((l) {
+            final haystack =
+                '${l.product.title} ${l.product.description}'.toLowerCase();
+            return haystack.contains(q);
+          }).toList();
+    _cachedSource = listings;
+    _cachedQuery = q;
+    _cachedFilter = _filter;
+    _cachedSort = _sort;
+    _cachedResults = sortListings(matched, _sort);
+    return _cachedResults;
   }
 
   void _clearAll() {
@@ -78,11 +105,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   @override
   Widget build(BuildContext context) {
     final liveAsync = ref.watch(liveListingsProvider);
-    final results = liveAsync.when(
-      data: (listings) => _applyFilters(listings),
-      loading: () => const <Listing>[],
-      error: (_, __) => const <Listing>[],
-    );
+    final feed = liveAsync.valueOrNull;
+    final results =
+        feed == null ? const <Listing>[] : _applyFilters(feed.listings);
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final cardAspect = 0.68 / textScale.clamp(1.0, 1.8);
 
     return TregaScaffold(
       appBar: TregaAppBar(title: const Text('Search')),
@@ -197,9 +224,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           // city, category, plus Save search for the current query.
           ListingFilterBar(
             filter: _filter,
-            cities: feedCities(
-              liveAsync.valueOrNull ?? const <Listing>[],
-            ),
+            cities: feedCities(feed?.listings ?? const <Listing>[]),
+            sort: _sort,
+            onSortChanged: (sort) => setState(() => _sort = sort),
             categories:
                 ref.watch(categoriesProvider).valueOrNull,
             saveQuery: _controller.text,
@@ -210,12 +237,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 ? GridView.builder(
                     padding: const EdgeInsets.all(16),
                     physics: const NeverScrollableScrollPhysics(),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: 2,
                       mainAxisSpacing: 12,
                       crossAxisSpacing: 12,
-                      childAspectRatio: 0.68,
+                      childAspectRatio: cardAspect,
                     ),
                     itemCount: 6,
                     itemBuilder: (context, i) =>
@@ -229,13 +255,37 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                             ref.invalidate(liveListingsProvider),
                       )
                     : results.isEmpty
-                        ? EmptyState(
-                            icon: PhosphorIconsRegular.magnifyingGlass,
-                            title: 'No matches',
-                            subtitle:
-                                'Nothing live matches this search right now. Save the search to get an alert when one is listed, or clear it to browse everything.',
-                            actionLabel: 'Clear search and filters',
-                            onAction: _clearAll,
+                        ? Column(
+                            children: [
+                              Expanded(
+                                child: EmptyState(
+                                  icon: PhosphorIconsRegular.magnifyingGlass,
+                                  title: 'No matches',
+                                  subtitle: (feed?.hasMore ?? false)
+                                      ? 'Nothing in the loaded listings matches yet. Load more listings to search deeper, save the search for an alert, or clear it to browse everything.'
+                                      : 'Nothing live matches this search right now. Save the search to get an alert when one is listed, or clear it to browse everything.',
+                                  actionLabel: 'Clear search and filters',
+                                  onAction: _clearAll,
+                                ),
+                              ),
+                              if (feed?.hasMore ?? false)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 16),
+                                  child: TextButton(
+                                    onPressed: feed!.loadingMore
+                                        ? null
+                                        : () => ref
+                                            .read(liveListingsProvider
+                                                .notifier)
+                                            .loadMore(),
+                                    child: Text(
+                                      feed.loadingMore
+                                          ? 'Loading...'
+                                          : 'Load more listings',
+                                    ),
+                                  ),
+                                ),
+                            ],
                           )
                         : EasyRefresh(
                             header: const ClassicHeader(
@@ -248,17 +298,37 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                             ),
                             onRefresh: () =>
                                 ref.refresh(liveListingsProvider.future),
-                            child: GridView.builder(
+                            child: NotificationListener<ScrollNotification>(
+                              onNotification: (notification) {
+                                final metrics = notification.metrics;
+                                if (metrics.axis == Axis.vertical &&
+                                    metrics.pixels >=
+                                        metrics.maxScrollExtent - 600) {
+                                  ref
+                                      .read(liveListingsProvider.notifier)
+                                      .loadMore();
+                                }
+                                return false;
+                              },
+                              child: GridView.builder(
                               padding: const EdgeInsets.all(16),
                               gridDelegate:
-                                  const SliverGridDelegateWithFixedCrossAxisCount(
+                                  SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: 2,
                                 mainAxisSpacing: 12,
                                 crossAxisSpacing: 12,
-                                childAspectRatio: 0.68,
+                                childAspectRatio: cardAspect,
                               ),
-                              itemCount: results.length,
+                              itemCount: results.length + 1,
                               itemBuilder: (context, i) {
+                                if (i == results.length) {
+                                  return _SearchFooter(
+                                    feed: feed,
+                                    onLoadMore: () => ref
+                                        .read(liveListingsProvider.notifier)
+                                        .loadMore(),
+                                  );
+                                }
                                 final listing = results[i];
                                 return Entrance(
                                   index: i % 8,
@@ -275,6 +345,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                                   ),
                                 );
                               },
+                              ),
                             ),
                           ),
           ),
@@ -283,4 +354,66 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     );
   }
 
+}
+
+/// Last grid cell: pagination state for search. Search covers
+/// the loaded listings; loading more widens the set.
+class _SearchFooter extends StatelessWidget {
+  final FeedPageState? feed;
+  final VoidCallback onLoadMore;
+
+  const _SearchFooter({required this.feed, required this.onLoadMore});
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    final state = feed;
+    if (state == null) return const SizedBox.shrink();
+    if (state.loadingMore) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (state.loadMoreError != null) {
+      return Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            'Could not load more listings.',
+            textAlign: TextAlign.center,
+            style: textTheme.bodyMedium?.copyWith(color: AppColors.error),
+          ),
+          TextButton(
+            onPressed: onLoadMore,
+            child: const Text('Try again'),
+          ),
+        ],
+      );
+    }
+    if (state.hasMore) {
+      return Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            'Search covers loaded listings. Load more to '
+            'search deeper.',
+            textAlign: TextAlign.center,
+            style: textTheme.bodySmall?.copyWith(
+              color: AppColors.textSecondary,
+            ),
+          ),
+          TextButton(
+            onPressed: onLoadMore,
+            child: const Text('Load more listings'),
+          ),
+        ],
+      );
+    }
+    return Center(
+      child: Text(
+        'End of listings.',
+        style: textTheme.bodySmall?.copyWith(
+          color: AppColors.textSecondary,
+        ),
+      ),
+    );
+  }
 }

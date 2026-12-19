@@ -7,6 +7,8 @@ import '../models/kyc_verification.dart';
 import '../models/listing.dart';
 import '../models/order.dart';
 import '../models/rating.dart';
+import '../models/referral.dart';
+import '../models/support_ticket.dart';
 import '../models/saved_address.dart';
 import '../models/saved_search.dart';
 import '../models/user.dart';
@@ -52,6 +54,12 @@ class FirestoreService {
       _db.collection('ratings');
   CollectionReference<Map<String, dynamic>> get _savedSearches =>
       _db.collection('savedSearches');
+  CollectionReference<Map<String, dynamic>> get _supportTickets =>
+      _db.collection('supportTickets');
+  CollectionReference<Map<String, dynamic>> get _referrals =>
+      _db.collection('referrals');
+  CollectionReference<Map<String, dynamic>> get _referralPayouts =>
+      _db.collection('referralPayouts');
 
   CollectionReference<Map<String, dynamic>> _notifications(String uid) =>
       _users.doc(uid).collection('notifications');
@@ -255,19 +263,62 @@ class FirestoreService {
   // ── Listings ───────────────────────────────────────────────────────────
 
   /// Public feed: only `live` listings, newest first.
-  Stream<List<Listing>> watchLiveListings({String? currentUid}) {
+  Stream<List<Listing>> watchLiveListings({
+    String? currentUid,
+    int limit = 50,
+  }) {
+    return watchLiveListingsPage(currentUid: currentUid, limit: limit)
+        .map((page) => page.listings);
+  }
+
+  /// First feed page as a live stream, with the last document
+  /// kept as the cursor for [fetchLiveListingsPage]. The home
+  /// feed paginates with this pair: page one stays live, deeper
+  /// pages load on scroll with `startAfterDocument`, so a
+  /// low-end phone never decodes the whole catalog at once.
+  Stream<ListingPage> watchLiveListingsPage({
+    String? currentUid,
+    int limit = 24,
+  }) {
     return _listings
         .where('status', isEqualTo: 'live')
         .orderBy('createdAt', descending: true)
-        .limit(50)
+        .limit(limit)
         .snapshots()
-        .map((snap) => snap.docs
-            .map((d) => ListingFirestore.fromFirestore(
-                  d.data(),
-                  d.id,
-                  currentUid: currentUid,
-                ),)
-            .toList(),);
+        .map((snap) => ListingPage(
+              listings: snap.docs
+                  .map((d) => ListingFirestore.fromFirestore(
+                        d.data(),
+                        d.id,
+                        currentUid: currentUid,
+                      ),)
+                  .toList(),
+              lastDoc: snap.docs.isEmpty ? null : snap.docs.last,
+            ),);
+  }
+
+  /// One more feed page after [startAfter], one-off read.
+  Future<ListingPage> fetchLiveListingsPage({
+    String? currentUid,
+    required DocumentSnapshot<Map<String, dynamic>> startAfter,
+    int limit = 24,
+  }) async {
+    final snap = await _listings
+        .where('status', isEqualTo: 'live')
+        .orderBy('createdAt', descending: true)
+        .startAfterDocument(startAfter)
+        .limit(limit)
+        .get();
+    return ListingPage(
+      listings: snap.docs
+          .map((d) => ListingFirestore.fromFirestore(
+                d.data(),
+                d.id,
+                currentUid: currentUid,
+              ),)
+          .toList(),
+      lastDoc: snap.docs.isEmpty ? null : snap.docs.last,
+    );
   }
 
   Stream<Listing?> watchListing(String id, {String? currentUid}) {
@@ -282,20 +333,63 @@ class FirestoreService {
   }
 
   Stream<List<Listing>> watchCategoryListings(String categoryId,
-      {String? currentUid,}) {
+      {String? currentUid, int limit = 50,}) {
+    return watchCategoryListingsPage(
+      categoryId,
+      currentUid: currentUid,
+      limit: limit,
+    ).map((page) => page.listings);
+  }
+
+  /// First category page as a live stream, cursor included.
+  /// Same pagination pair as the home feed.
+  Stream<ListingPage> watchCategoryListingsPage(
+    String categoryId, {
+    String? currentUid,
+    int limit = 24,
+  }) {
     return _listings
         .where('status', isEqualTo: 'live')
         .where('categoryId', isEqualTo: categoryId)
         .orderBy('createdAt', descending: true)
-        .limit(50)
+        .limit(limit)
         .snapshots()
-        .map((snap) => snap.docs
-            .map((d) => ListingFirestore.fromFirestore(
-                  d.data(),
-                  d.id,
-                  currentUid: currentUid,
-                ),)
-            .toList(),);
+        .map((snap) => ListingPage(
+              listings: snap.docs
+                  .map((d) => ListingFirestore.fromFirestore(
+                        d.data(),
+                        d.id,
+                        currentUid: currentUid,
+                      ),)
+                  .toList(),
+              lastDoc: snap.docs.isEmpty ? null : snap.docs.last,
+            ),);
+  }
+
+  /// One more category page after [startAfter], one-off read.
+  Future<ListingPage> fetchCategoryListingsPage(
+    String categoryId, {
+    String? currentUid,
+    required DocumentSnapshot<Map<String, dynamic>> startAfter,
+    int limit = 24,
+  }) async {
+    final snap = await _listings
+        .where('status', isEqualTo: 'live')
+        .where('categoryId', isEqualTo: categoryId)
+        .orderBy('createdAt', descending: true)
+        .startAfterDocument(startAfter)
+        .limit(limit)
+        .get();
+    return ListingPage(
+      listings: snap.docs
+          .map((d) => ListingFirestore.fromFirestore(
+                d.data(),
+                d.id,
+                currentUid: currentUid,
+              ),)
+          .toList(),
+      lastDoc: snap.docs.isEmpty ? null : snap.docs.last,
+    );
   }
 
   Stream<List<Listing>> watchSellerListings(String sellerId) {
@@ -809,6 +903,87 @@ class FirestoreService {
   /// The doc ID `{listingId}_{reporterId}` guarantees one report per user
   /// per listing without needing a query. Clients can only create; reads
   /// are admin-only (see firestore.rules).
+  // ── Support tickets ────────────────────────────────────────────────
+
+  /// The caller's support tickets, newest activity first.
+  /// Single-field query on `uid` plus an in-code sort, so no
+  /// composite index is needed at this scale. Writes go through
+  /// callables only; these streams are read-only.
+  Stream<List<SupportTicket>> watchMySupportTickets(String uid) {
+    return _supportTickets.where('uid', isEqualTo: uid).snapshots().map(
+      (snap) {
+        final tickets = snap.docs
+            .map((d) => SupportTicket.fromFirestore(d.data(), d.id))
+            .toList();
+        tickets.sort((a, b) {
+          final at = a.activityAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          final bt = b.activityAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          return bt.compareTo(at);
+        });
+        return tickets;
+      },
+    );
+  }
+
+  /// One ticket doc, live. Null when the ticket is gone or not
+  /// readable (rules allow the owner and admins only).
+  Stream<SupportTicket?> watchSupportTicket(String ticketId) {
+    return _supportTickets.doc(ticketId).snapshots().map((doc) {
+      if (!doc.exists) return null;
+      return SupportTicket.fromFirestore(doc.data()!, ticketId);
+    });
+  }
+
+  /// Messages of one ticket, oldest first.
+  Stream<List<SupportMessage>> watchSupportMessages(String ticketId) {
+    return _supportTickets
+        .doc(ticketId)
+        .collection('messages')
+        .orderBy('createdAt')
+        .snapshots()
+        .map((snap) => snap.docs
+            .map((d) => SupportMessage.fromFirestore(d.data(), d.id))
+            .toList(),);
+  }
+
+  // ── Referrals ──────────────────────────────────────────────────────
+
+  /// Invites where the caller is the referrer, newest first.
+  /// Single-field query plus in-code sort. The invitee's identity
+  /// is never exposed here; only status and timing.
+  Stream<List<ReferralInvite>> watchMyReferralInvites(String uid) {
+    return _referrals.where('referrerUid', isEqualTo: uid).snapshots().map(
+      (snap) {
+        final invites = snap.docs
+            .map((d) => ReferralInvite.fromFirestore(d.data(), d.id))
+            .toList();
+        invites.sort((a, b) {
+          final at = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          final bt = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          return bt.compareTo(at);
+        });
+        return invites;
+      },
+    );
+  }
+
+  /// Rewards owed to the caller, newest first.
+  Stream<List<ReferralPayout>> watchMyReferralPayouts(String uid) {
+    return _referralPayouts.where('uid', isEqualTo: uid).snapshots().map(
+      (snap) {
+        final payouts = snap.docs
+            .map((d) => ReferralPayout.fromFirestore(d.data(), d.id))
+            .toList();
+        payouts.sort((a, b) {
+          final at = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          final bt = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          return bt.compareTo(at);
+        });
+        return payouts;
+      },
+    );
+  }
+
   Future<void> reportListing({
     required String listingId,
     required String reporterId,
@@ -823,3 +998,13 @@ class FirestoreService {
   }
 }
 
+/// One page of listings plus the cursor for the next page.
+///
+/// [lastDoc] is null when the page is empty. Paginators treat a
+/// page shorter than the requested limit as the end of the feed.
+class ListingPage {
+  final List<Listing> listings;
+  final DocumentSnapshot<Map<String, dynamic>>? lastDoc;
+
+  const ListingPage({required this.listings, required this.lastDoc});
+}

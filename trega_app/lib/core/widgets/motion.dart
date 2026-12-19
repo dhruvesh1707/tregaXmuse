@@ -311,6 +311,7 @@ class _LikeButtonState extends State<LikeButton>
           widget.isLiked ? PhosphorIconsFill.heart : PhosphorIconsRegular.heart,
           color: widget.isLiked ? AppColors.error : widget.unlikedColor,
         ),
+        tooltip: widget.isLiked ? 'Remove from wishlist' : 'Add to wishlist',
         onPressed: () {
           TregaHaptics.tap();
           widget.onTap?.call();

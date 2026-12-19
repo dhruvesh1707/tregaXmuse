@@ -347,7 +347,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
   /// there are enough to be meaningful.
   String? _similarPriceHint(List<Category> categories) {
     if (_categoryId == null) return null;
-    final feed = ref.watch(liveListingsProvider).valueOrNull;
+    final feed = ref.watch(liveListingsProvider).valueOrNull?.listings;
     if (feed == null) return null;
     final prices = feed
         .where((l) => l.product.categoryId == _categoryId)
@@ -2097,27 +2097,44 @@ static bool _isValidUpi(String upi) =>
                                       ),
                                     ),
                                     Positioned(
-                                      top: 4,
-                                      right: 4,
-                                      child: GestureDetector(
-                                        onTap: () {
-                                        setState(() => _pickedMedia
-                                            .removeAt(e.key));
-                                        _resetPublishUploads();
-                                        _saveDraft();
-                                      },
-                                        child: Container(
-                                          padding:
-                                              const EdgeInsets.all(4),
-                                          decoration:
-                                              const BoxDecoration(
-                                            color: Colors.black54,
-                                            shape: BoxShape.circle,
-                                          ),
-                                          child: const Icon(
-                                            PhosphorIconsRegular.x,
-                                            size: 14,
-                                            color: Colors.white,
+                                      top: 0,
+                                      right: 0,
+                                      child: Semantics(
+                                        button: true,
+                                        label: 'Remove photo '
+                                            '${e.key + 1}',
+                                        child: GestureDetector(
+                                          behavior:
+                                              HitTestBehavior.opaque,
+                                          onTap: () {
+                                            setState(() => _pickedMedia
+                                                .removeAt(e.key));
+                                            _resetPublishUploads();
+                                            _saveDraft();
+                                          },
+                                          child: Container(
+                                            // 44dp target; the
+                                            // visible circle stays
+                                            // small inside it.
+                                            width: 44,
+                                            height: 44,
+                                            alignment: Alignment.topRight,
+                                            padding:
+                                                const EdgeInsets.all(4),
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.all(4),
+                                              decoration:
+                                                  const BoxDecoration(
+                                                color: Colors.black54,
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const Icon(
+                                                PhosphorIconsRegular.x,
+                                                size: 14,
+                                                color: Colors.white,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -2590,7 +2607,11 @@ class _CategoryGridTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: 'Category $name',
+      child: InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(24),
       child: Container(
@@ -2624,6 +2645,7 @@ class _CategoryGridTile extends StatelessWidget {
             ),
           ],
         ),
+      ),
       ),
     );
   }

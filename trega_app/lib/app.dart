@@ -21,6 +21,8 @@ import 'features/profile/screens/legal/legal_page_screen.dart';
 import 'features/profile/screens/kyc_screen.dart';
 import 'features/profile/screens/my_listings_screen.dart';
 import 'features/profile/screens/profile_screen.dart';
+import 'features/profile/screens/referral_screen.dart';
+import 'features/support/screens/support_thread_screen.dart';
 import 'features/profile/screens/saved_addresses_screen.dart';
 import 'features/profile/screens/settings_screen.dart';
 import 'features/search/screens/category_screen.dart';
@@ -137,6 +139,13 @@ class TregaApp extends StatelessWidget {
         builder = (_) => const KycScreen();
       case SavedAddressesScreen.routeName:
         builder = (_) => const SavedAddressesScreen();
+      case SupportThreadScreen.routeName:
+        // Deep link target for support_reply notifications; the
+        // ticket id rides as the route argument.
+        final ticketId = settings.arguments as String?;
+        builder = (_) => SupportThreadScreen(ticketId: ticketId ?? '');
+      case ReferralScreen.routeName:
+        builder = (_) => const ReferralScreen();
       default:
         builder = (_) => const SplashScreen();
     }

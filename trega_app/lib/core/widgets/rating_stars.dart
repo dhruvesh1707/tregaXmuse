@@ -44,7 +44,14 @@ class RatingStars extends StatelessWidget {
           ),
       ],
     );
-    if (!showLabel) return stars;
+    // One spoken summary instead of five bare star glyphs.
+    final spoken = ratingCount == 0
+        ? 'No ratings yet'
+        : 'Rated ${ratingAvg.toStringAsFixed(1)} out of 5, '
+            '$ratingCount ${ratingCount == 1 ? 'rating' : 'ratings'}';
+    if (!showLabel) {
+      return Semantics(label: spoken, child: ExcludeSemantics(child: stars));
+    }
     final label = ratingCount == 0
         ? 'No ratings yet'
         : '${ratingAvg.toStringAsFixed(1)} ($ratingCount '
@@ -52,7 +59,7 @@ class RatingStars extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        stars,
+        ExcludeSemantics(child: stars),
         const SizedBox(width: 6),
         Flexible(
           child: Text(
@@ -85,20 +92,34 @@ class RatingStarPicker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (var i = 1; i <= 5; i++)
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            iconSize: size,
-            icon: Icon(
-              PhosphorIconsRegular.star,
-              color: i <= value ? AppColors.accentDeep : AppColors.divider,
+    return Semantics(
+      label: value == 0
+          ? 'Pick a rating, 1 to 5 stars'
+          : 'Your rating: $value of 5 stars',
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 1; i <= 5; i++)
+            Semantics(
+              button: true,
+              selected: i == value,
+              label: 'Rate $i ${i == 1 ? 'star' : 'stars'}',
+              child: IconButton(
+                // 44dp minimum target: compact density shrank
+                // the star buttons below it.
+                constraints:
+                    const BoxConstraints(minWidth: 44, minHeight: 44),
+                iconSize: size,
+                icon: Icon(
+                  PhosphorIconsRegular.star,
+                  color:
+                      i <= value ? AppColors.accentDeep : AppColors.divider,
+                ),
+                onPressed: () => onChanged(i),
+              ),
             ),
-            onPressed: () => onChanged(i),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }

@@ -13,6 +13,9 @@ import Bids from './pages/Bids';
 import Categories from './pages/Categories';
 import Reports from './pages/Reports';
 import Ratings from './pages/Ratings';
+import Support from './pages/Support';
+import Referrals from './pages/Referrals';
+import Alerts from './pages/Alerts';
 import Campaigns from './pages/Campaigns';
 import Settings from './pages/Settings';
 
@@ -81,6 +84,9 @@ export default function App() {
               <Route path="categories" element={<Categories />} />
               <Route path="reports" element={<Reports />} />
               <Route path="ratings" element={<Ratings />} />
+              <Route path="support" element={<Support />} />
+              <Route path="referrals" element={<Referrals />} />
+              <Route path="alerts" element={<Alerts />} />
               <Route path="campaigns" element={<Campaigns />} />
               <Route path="settings" element={<Settings />} />
             </Route>

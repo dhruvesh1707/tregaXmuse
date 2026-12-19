@@ -24,7 +24,9 @@ service cloud.firestore {
         && request.resource.data.verifiedSeller == false
         && !request.resource.data.keys().hasAny(
              ['banned', 'bannedAt', 'banReason', 'ratingAvg',
-              'ratingCount', 'completedSales', 'completedPurchases']);
+              'ratingCount', 'completedSales', 'completedPurchases',
+              'referralCode', 'referredBy', 'referredAt',
+              'referralRewardsEarned']);
       allow update: if signedIn()
         && request.auth.uid == uid
         && request.resource.data.diff(resource.data).affectedKeys()
@@ -89,7 +91,8 @@ service cloud.firestore {
         && !request.resource.data.keys().hasAny(
              ['reviewFlags', 'reviewFlagDetails', 'checksDoneAt',
               'previousPrice', 'priceUpdatedAt', 'liveAt', 'soldAt',
-              'soldTo', 'acceptedBidId', 'rejectionReason'])
+              'soldTo', 'acceptedBidId', 'rejectionReason',
+              'rankScore', 'rankScoreAt'])
         && request.resource.data.keys().hasAll(
              ['sellerId', 'title', 'description', 'categoryId',
               'price', 'condition', 'photos', 'status'])
@@ -117,7 +120,8 @@ service cloud.firestore {
                            'checksDoneAt', 'previousPrice',
                            'priceUpdatedAt', 'liveAt', 'soldAt',
                            'soldTo', 'acceptedBidId',
-                           'rejectionReason', 'viewCount'])
+                           'rejectionReason', 'viewCount',
+                           'rankScore', 'rankScoreAt'])
               : !request.resource.data.diff(resource.data).affectedKeys()
                   .hasAny(['status', 'sellerId', 'createdAt',
                            'categoryId', 'price', 'photos',
@@ -129,7 +133,8 @@ service cloud.firestore {
                            'checksDoneAt', 'previousPrice',
                            'priceUpdatedAt', 'liveAt', 'soldAt',
                            'soldTo', 'acceptedBidId',
-                           'rejectionReason', 'viewCount']))
+                           'rejectionReason', 'viewCount',
+                           'rankScore', 'rankScoreAt']))
           && (!request.resource.data.diff(resource.data).affectedKeys()
                 .hasAny(['description'])
               || (request.resource.data.description is string
@@ -331,6 +336,73 @@ service cloud.firestore {
     // Duplicate-serial index keyed by the hash of the normalized
     // serial. Functions-only, like aadhaarIndex.
     match /serialIndex/{serialKey} {
+      allow read, write: if false;
+    }
+
+    // ── supportTickets/{ticketId} ────────────────────────────────
+    // Support conversations with the Trega team, written only by
+    // the support callables. Owners read their own tickets; the
+    // admin panel reads all. Messages are readable by the ticket
+    // owner and admins.
+    match /supportTickets/{ticketId} {
+      allow read: if signedIn()
+        && (resource.data.uid == request.auth.uid || isAdmin());
+      allow write: if false;
+
+      match /messages/{msgId} {
+        allow read: if signedIn()
+          && (get(/databases/$(database)/documents/supportTickets/$(ticketId))
+                .data.uid == request.auth.uid
+              || isAdmin());
+        allow write: if false;
+      }
+    }
+
+    // ── adminAlerts/{alertId} ────────────────────────────────────
+    // Operational alerts from the hourly ops sweep. Admin panel
+    // reads them; acknowledgement goes through the ackAdminAlert
+    // callable, so client writes stay off.
+    match /adminAlerts/{alertId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ── metricsCounters/{docId} ──────────────────────────────────
+    // Maintained dashboard counters (the `global` doc). Written
+    // only by Cloud Functions; admins read them for the metrics
+    // dashboard.
+    match /metricsCounters/{docId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ── referrals/{inviteeUid} ───────────────────────────────────
+    // Referral attribution and reward state, written only by the
+    // referral callables and the reward sweep. Either party may
+    // read their referral; admins read all.
+    match /referrals/{inviteeUid} {
+      allow read: if signedIn()
+        && (resource.data.referrerUid == request.auth.uid
+            || resource.data.inviteeUid == request.auth.uid
+            || isAdmin());
+      allow write: if false;
+    }
+
+    // ── referralPayouts/{payoutId} ───────────────────────────────
+    // Rs 100 UPI payout records. Owners read their own (including
+    // the UPI ID they submitted); admins read all for the payout
+    // queue. A user's UPI ID is never readable by another user.
+    match /referralPayouts/{payoutId} {
+      allow read: if signedIn()
+        && (resource.data.uid == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // ── referralCodes/{code} ─────────────────────────────────────
+    // Code claim docs that make referral codes unique. Functions
+    // only, like aadhaarIndex: clients get their code from the
+    // getReferralInfo callable and never read the index.
+    match /referralCodes/{code} {
       allow read, write: if false;
     }
 

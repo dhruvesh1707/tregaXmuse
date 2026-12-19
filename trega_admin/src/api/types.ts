@@ -64,6 +64,10 @@ export interface UserLite {
   completedSales?: number;
   completedPurchases?: number;
   banned?: boolean;
+  /** Server-generated referral code (users.referralCode). */
+  referralCode?: string;
+  /** Uid of the user who referred this user, set once at signup. */
+  referredBy?: string;
 }
 
 /** Full user row for the Users page (users/{uid}). */
@@ -369,6 +373,171 @@ export interface BannedIdentity {
   bannedBy?: string;
   bannedAt: string; // ISO
   active: boolean;
+}
+
+/** metricsCounters/global, maintained by Cloud Functions on state flips
+ * and rebuilt by the recomputeMetrics callable. All values are all-time
+ * totals. paidOrders is optional: older counter docs may not carry it,
+ * and the dashboard then falls back to a bounded orders read. */
+export interface MetricsCounters {
+  listingsLive: number;
+  listingsPending: number;
+  offersTotal: number;
+  ordersByStatus: Record<string, number>;
+  /** Sum of amount over orders with paymentStatus SUCCESS. */
+  gmvPaid: number;
+  disputesTotal: number;
+  disputesOpen: number;
+  settlementsPendingTotal: number;
+  settlementsPaidTotal: number;
+  /** Count of orders with paymentStatus SUCCESS, when maintained. */
+  paidOrders?: number;
+  recomputedAt?: string; // ISO
+  updatedAt?: string; // ISO
+}
+
+/** Last-30-days numbers computed client-side from a bounded orders read
+ * (newest 1000 orders by createdAt). truncated is true when the read
+ * filled the limit and the oldest sampled order is still inside the
+ * window, so older orders in the window may be missing. */
+export interface Metrics30d {
+  windowDays: number;
+  sampledOrders: number;
+  truncated: boolean;
+  orders: number;
+  paidOrders: number;
+  gmv: number;
+  disputes: number;
+  /** Paid orders and disputed orders across the whole sampled set,
+   * any date. When sampledOrders is under the read limit the sample
+   * covers every order, so these double as all-time fallbacks. */
+  sampledPaidOrders: number;
+  sampledDisputes: number;
+}
+
+/** One payout reconciliation row, built from an order whose settlement
+ * is eligible or paid. upiId comes from the listing private details
+ * snapshot (same source as the Orders settlement block). */
+export interface SettlementRow {
+  orderId: string;
+  sellerId: string;
+  sellerName: string;
+  amount: number;
+  upiId: string;
+  status: 'eligible' | 'paid';
+  paidAt?: string; // ISO
+  utr?: string;
+  createdAt: string; // ISO
+}
+
+export type SupportTicketStatus = 'open' | 'answered' | 'closed';
+export type SupportCategory = 'order' | 'payment' | 'listing' | 'kyc' | 'account' | 'other';
+
+/** supportTickets/{ticketId}. Support communication with Trega only,
+ * never buyer to seller chat. Writes go through callables. */
+export interface SupportTicket {
+  id: string;
+  uid: string;
+  userName: string;
+  category: SupportCategory;
+  subject: string;
+  status: SupportTicketStatus;
+  orderId?: string;
+  listingId?: string;
+  listingTitle?: string;
+  unreadForUser: boolean;
+  unreadForAdmin: boolean;
+  createdAt: string; // ISO
+  updatedAt?: string; // ISO
+  lastMessageAt?: string; // ISO
+}
+
+/** supportTickets/{ticketId}/messages/{msgId}. from is the user uid or
+ * the literal "admin". */
+export interface SupportMessage {
+  id: string;
+  from: string;
+  fromAdmin: boolean;
+  text: string;
+  photoUrl?: string;
+  createdAt: string; // ISO
+}
+
+export type AdminAlertType =
+  | 'shipment_failed'
+  | 'payment_stuck'
+  | 'webhook_silent'
+  | 'dispute_ageing'
+  | 'referral_fraud';
+
+/** adminAlerts/{alertId}, written by the hourly opsAlertSweep. One open
+ * alert per dedupeKey (type plus refId). Acknowledged via the
+ * ackAdminAlert callable. */
+export interface AdminAlert {
+  id: string;
+  type: AdminAlertType | string;
+  severity: string;
+  refId: string;
+  message: string;
+  status: 'open' | 'acknowledged' | string;
+  dedupeKey?: string;
+  createdAt: string; // ISO
+  acknowledgedAt?: string; // ISO
+}
+
+export type ReferralPayoutStatus = 'pending_details' | 'ready' | 'paid' | 'rejected';
+
+/** referralPayouts/{id}. Rs 100 UPI reward per side, paid manually by
+ * the admin outside the system; the UTR is recorded through the
+ * markReferralPayoutPaid callable. upiId is admin-visible only. */
+export interface ReferralPayout {
+  id: string;
+  uid: string;
+  userName: string;
+  referralId: string;
+  orderId: string;
+  amount: number;
+  upiId?: string;
+  status: ReferralPayoutStatus;
+  rejectReason?: string;
+  fraudFlags: string[];
+  createdAt: string; // ISO
+  readyAt?: string; // ISO
+  paidAt?: string; // ISO
+  utr?: string;
+}
+
+export type ReferralStatus = 'attributed' | 'ordered' | 'rewarded' | 'blocked';
+
+/** referrals/{id}, one attribution of an invited user to a referrer. */
+export interface Referral {
+  id: string;
+  referrerUid: string;
+  referrerName: string;
+  inviteeUid: string;
+  inviteeName: string;
+  code: string;
+  status: ReferralStatus;
+  blockReason?: string;
+  qualifyingOrderId?: string;
+  createdAt: string; // ISO
+  rewardedAt?: string; // ISO
+}
+
+/** Referral payout totals from a bounded raw read of referralPayouts. */
+export interface ReferralPayoutTotals {
+  sampled: number;
+  truncated: boolean;
+  paidTotal: number;
+  paidCount: number;
+  readyTotal: number;
+  readyCount: number;
+  pendingDetailsTotal: number;
+  pendingDetailsCount: number;
+  /** pending_details plus ready, the money still to go out. */
+  pendingTotal: number;
+  rejectedCount: number;
+  flaggedCount: number;
 }
 
 /** campaigns/{id}, one broadcast push, written by the sendCampaign callable. */

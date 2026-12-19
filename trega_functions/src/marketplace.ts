@@ -14,10 +14,16 @@ import {
   listingMediaReady,
   PRICE_SANITY_FRACTION,
   PRICE_SANITY_MIN_SAMPLES,
+  rankScoreForListing,
   recheckSerial,
   recomputeCategoryStats,
   runListingChecks,
 } from "./safety";
+import {
+  queueListingStatusDelta,
+  queueMetrics,
+  txOrderStatusDelta,
+} from "./metrics";
 import { matchSavedSearchesForListing } from "./alerts";
 import { countCompletedOrderTx } from "./ratings";
 import { appendStatusHistory } from "./orderHistory";
@@ -35,6 +41,8 @@ type PushJob = {
   listingId?: string;
   bidId?: string;
   orderId?: string;
+  ticketId?: string;
+  payoutId?: string;
 };
 
 /** Sends one push via FCM. Never throws, a push must not fail the callable. */
@@ -48,6 +56,8 @@ async function sendPush(job: PushJob): Promise<void> {
     if (job.listingId) data.listingId = job.listingId;
     if (job.bidId) data.bidId = job.bidId;
     if (job.orderId) data.orderId = job.orderId;
+    if (job.ticketId) data.ticketId = job.ticketId;
+    if (job.payoutId) data.payoutId = job.payoutId;
     const res = await admin.messaging().sendEachForMulticast({
       tokens,
       notification: { title: job.title, body: job.body },
@@ -210,6 +220,23 @@ export async function onListingUpdateHandler(
     typeof before?.categoryId === "string" ? before.categoryId : undefined;
   const becameLive = before?.status !== "live" && after.status === "live";
   const leftLive = before?.status === "live" && after.status !== "live";
+
+  // Metrics: every listing status flip lands here exactly once,
+  // whichever handler caused it (publish checks, admin review, ban
+  // takedown, price-edit routing, payment sold flip, serial
+  // recheck), so the live and pending counters are adjusted from
+  // this single diff instead of in each handler. Deletes never
+  // reach an update trigger; the delete paths adjust separately.
+  if (before?.status !== after.status) {
+    const db = admin.firestore();
+    const metricsBatch = db.batch();
+    queueListingStatusDelta(
+      metricsBatch,
+      before?.status as string | undefined,
+      after.status as string | undefined
+    );
+    await metricsBatch.commit();
+  }
   const priceChangedLive =
     before?.status === "live" &&
     after.status === "live" &&
@@ -360,6 +387,11 @@ async function deleteListingRecords(
   db: admin.firestore.Firestore,
   listingId: string
 ): Promise<void> {
+  // Metrics: a deleted live or pending listing leaves the counters.
+  // Read the status before the recursive delete; update triggers
+  // never fire for deletes.
+  const statusSnap = await db.collection("listings").doc(listingId).get();
+  const deletedStatus = statusSnap.data()?.status as string | undefined;
   // Bids on this listing (single-field query, no composite index needed).
   // Deleted in batch-sized chunks; bid counts per listing are small, but
   // the loop keeps a pathological case under the 500-write batch limit.
@@ -375,6 +407,12 @@ async function deleteListingRecords(
 
   // Doc + `private` subcollection in one recursive delete.
   await db.recursiveDelete(db.collection("listings").doc(listingId));
+
+  if (deletedStatus === "live" || deletedStatus === "pending") {
+    const metricsBatch = db.batch();
+    queueListingStatusDelta(metricsBatch, deletedStatus, undefined);
+    await metricsBatch.commit();
+  }
 
   // Free the serial index claim so the serial can be listed again.
   // (The publish checks also treat a deleted holder as free, this
@@ -775,7 +813,13 @@ export async function onNotificationCreateHandler(
   const type = doc.type as string | undefined;
   if (!title || !body || !type) return;
   const link = (doc.data as
-    | { listingId?: string; bidId?: string; orderId?: string }
+    | {
+        listingId?: string;
+        bidId?: string;
+        orderId?: string;
+        ticketId?: string;
+        payoutId?: string;
+      }
     | undefined) ?? {};
 
   const db = admin.firestore();
@@ -801,6 +845,8 @@ export async function onNotificationCreateHandler(
     listingId: link.listingId,
     bidId: link.bidId,
     orderId: link.orderId,
+    ticketId: link.ticketId,
+    payoutId: link.payoutId,
   });
 }
 
@@ -849,7 +895,8 @@ export async function placeBidHandler(
   }
 
   const bidRef = db.collection("bids").doc();
-  await bidRef.set({
+  const batch = db.batch();
+  batch.set(bidRef, {
     listingId,
     buyerId: uid,
     sellerId: listing.sellerId,
@@ -857,6 +904,10 @@ export async function placeBidHandler(
     status: "open" satisfies BidStatus,
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+  queueMetrics(batch, {
+    offersTotal: admin.firestore.FieldValue.increment(1),
+  });
+  await batch.commit();
   return { bidId: bidRef.id };
 }
 
@@ -957,6 +1008,9 @@ export async function acceptBidHandler(
       ],
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+    // Metrics: the new order enters ordersByStatus as placed.
+    // Later transitions are counted by the orders update trigger.
+    txOrderStatusDelta(tx, null, "placed");
 
     for (const doc of others.docs) {
       if (doc.id !== bidId && doc.data().status === "open") {
@@ -1264,6 +1318,9 @@ export async function editListingPriceHandler(
   }
   const finalStatus: ListingStatus = triggered ? "pending" : currentStatus;
 
+  // The price sanity term of the rank score moves with the price.
+  const rankScore = await rankScoreForListing(db, data, { price });
+
   const batch = db.batch();
   batch.update(ref, {
     price,
@@ -1271,6 +1328,8 @@ export async function editListingPriceHandler(
     priceUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
     reviewFlags: flags,
     reviewFlagDetails: details,
+    rankScore,
+    rankScoreAt: admin.firestore.FieldValue.serverTimestamp(),
     ...(finalStatus !== currentStatus ? { status: finalStatus } : {}),
   });
   if (triggered && currentStatus === "live") {
