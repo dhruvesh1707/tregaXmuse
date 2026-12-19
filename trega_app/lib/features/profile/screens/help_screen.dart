@@ -500,7 +500,7 @@ class HelpScreen extends ConsumerWidget {
 /// The trust explainer: the four protections behind every deal,
 /// in plain language. Reused by the focused help open from
 /// listing pages and Profile.
-class SafetyExplainerSection extends StatelessWidget {
+class SafetyExplainerSection extends ConsumerWidget {
   const SafetyExplainerSection({super.key});
 
   /// Support tickets need an account (the thread is tied to
@@ -658,7 +658,7 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-class _FaqTile extends StatelessWidget {
+class _FaqTile extends ConsumerWidget {
   final String question;
   final String answer;
 

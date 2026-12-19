@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../delivery/express_delivery.dart';
 import '../firebase/firebase_providers.dart';
 import '../models/listing.dart';
+import '../models/product.dart';
 import '../theme/app_shadows.dart';
 import '../theme/app_theme.dart';
 import '../utils/format.dart';
