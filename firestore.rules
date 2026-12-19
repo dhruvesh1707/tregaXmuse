@@ -21,7 +21,10 @@ service cloud.firestore {
         && request.auth.uid == uid
         && request.resource.data.role == 'buyer'
         && request.resource.data.kycStatus == 'unverified'
-        && request.resource.data.verifiedSeller == false;
+        && request.resource.data.verifiedSeller == false
+        && !request.resource.data.keys().hasAny(
+             ['banned', 'bannedAt', 'banReason', 'ratingAvg',
+              'ratingCount', 'completedSales', 'completedPurchases']);
       allow update: if signedIn()
         && request.auth.uid == uid
         && request.resource.data.diff(resource.data).affectedKeys()
@@ -54,10 +57,11 @@ service cloud.firestore {
     }
 
     // ── listings/{listingId} ─────────────────────────────────────
-    // Clients create drafts; onListingCreate flips them to live
-    // immediately (reactive moderation, the team flags suspicious
-    // listings after the fact). Clients never write `status` directly.
-    // Only Aadhaar-verified users may sell (verified via BulkPe KYC).
+    // Clients create drafts, attach media, and the publish safety
+    // checks (onListingUpdate / safety.ts) flip the draft to live,
+    // pending (admin review) or rejected. Clients never write
+    // `status` or any server-managed field directly. Only
+    // Aadhaar-verified, non-banned users may sell.
     match /listings/{listingId} {
       // Seller, buyer (`soldTo`, set at payment time) or admin: the only
       // parties who may read an archived listing (sold 48h+ ago).
@@ -80,6 +84,12 @@ service cloud.firestore {
         && request.resource.data.status == 'draft'
         && get(/databases/$(database)/documents/users/$(request.auth.uid))
              .data.kycStatus == 'verified'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid))
+             .data.get('banned', false) != true
+        && !request.resource.data.keys().hasAny(
+             ['reviewFlags', 'reviewFlagDetails', 'checksDoneAt',
+              'previousPrice', 'priceUpdatedAt', 'liveAt', 'soldAt',
+              'soldTo', 'acceptedBidId', 'rejectionReason'])
         && request.resource.data.keys().hasAll(
              ['sellerId', 'title', 'description', 'categoryId',
               'price', 'condition', 'photos', 'status'])
@@ -87,11 +97,39 @@ service cloud.firestore {
         && request.resource.data.description.size() >= 40
         && request.resource.data.description.size() <= 1000;
       allow update: if signedIn() && (
-        // Owner editing their own non-live listing (status untouched).
+        // Owner editing their own listing (status untouched; status
+        // is server-only). While the listing is still a draft the
+        // publish flow attaches media, photo hashes, video fields,
+        // the masked serial and the approximate pickup point, so the
+        // draft branch allows those and forbids only true server
+        // fields. Once the listing leaves draft, price and pickup
+        // edits go through callables (editListingPrice,
+        // updateListingPickup) and media is immutable, so the
+        // non-draft branch forbids every server-managed key.
         // A changed description must be 40 to 1000 chars; an unchanged
         // description (for example a like) is not rechecked.
         (resource.data.sellerId == request.auth.uid
           && request.resource.data.status == resource.data.status
+          && (resource.data.status == 'draft'
+              ? !request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['status', 'sellerId', 'createdAt',
+                           'reviewFlags', 'reviewFlagDetails',
+                           'checksDoneAt', 'previousPrice',
+                           'priceUpdatedAt', 'liveAt', 'soldAt',
+                           'soldTo', 'acceptedBidId',
+                           'rejectionReason', 'viewCount'])
+              : !request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(['status', 'sellerId', 'createdAt',
+                           'categoryId', 'price', 'photos',
+                           'videoUrl', 'videoPosterUrl',
+                           'videoDurationSec', 'photoHashes',
+                           'serialMasked', 'pickupLatApprox',
+                           'pickupLngApprox', 'locationVerified',
+                           'reviewFlags', 'reviewFlagDetails',
+                           'checksDoneAt', 'previousPrice',
+                           'priceUpdatedAt', 'liveAt', 'soldAt',
+                           'soldTo', 'acceptedBidId',
+                           'rejectionReason', 'viewCount']))
           && (!request.resource.data.diff(resource.data).affectedKeys()
                 .hasAny(['description'])
               || (request.resource.data.description is string
@@ -247,6 +285,52 @@ service cloud.firestore {
     // `<tier>:ip:<ip>`). Functions-only; clients must never read or
     // write these.
     match /rateLimits/{key} {
+      allow read, write: if false;
+    }
+
+    // ── ratings/{orderId}_{raterUid} ─────────────────────────────
+    // Post-delivery ratings, written ONLY by the submitRating
+    // callable. Visible ratings are readable by any signed-in user;
+    // a hidden (moderated) rating is readable only by admins and its
+    // author.
+    match /ratings/{ratingId} {
+      allow read: if signedIn()
+        && (resource.data.get('hidden', false) != true
+            || isAdmin()
+            || resource.data.raterUid == request.auth.uid);
+      allow write: if false;
+    }
+
+    // ── savedSearches/{searchId} ─────────────────────────────────
+    // Written only by the saveSearch / deleteSavedSearch callables
+    // (the per-user cap lives there). Owners read their own; admins
+    // can read all for support.
+    match /savedSearches/{searchId} {
+      allow read: if signedIn()
+        && (resource.data.uid == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // ── bannedIdentities/{id} ────────────────────────────────────
+    // Ban records (phone hash, Aadhaar fingerprint). Admin panel
+    // reads them for the banned list; writes are callable-only.
+    match /bannedIdentities/{identityId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ── categoryStats/{categoryId} ───────────────────────────────
+    // Server-maintained category price medians. Admin read for the
+    // panel; clients never write.
+    match /categoryStats/{categoryId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ── serialIndex/{sha256} ─────────────────────────────────────
+    // Duplicate-serial index keyed by the hash of the normalized
+    // serial. Functions-only, like aadhaarIndex.
+    match /serialIndex/{serialKey} {
       allow read, write: if false;
     }
 

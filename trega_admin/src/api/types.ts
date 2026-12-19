@@ -24,9 +24,32 @@ export type BidStatus = 'open' | 'accepted' | 'rejected' | 'expired' | 'countere
 export interface MediaItem {
   url: string;
   type: 'image' | 'video';
+  /** Poster frame for videos (listings.videoPosterUrl). */
+  poster?: string;
 }
 
-/** Minimal user summary, users/{uid} in Firestore. */
+/** Server-written review flags on listings.reviewFlags. Any routing flag
+ * (all except location_unverified) sends a new listing to pending. */
+export type ReviewFlag =
+  | 'duplicate_photo'
+  | 'duplicate_serial'
+  | 'new_seller_high_value'
+  | 'price_below_market'
+  | 'missing_video'
+  | 'location_unverified';
+
+/** Per-flag evidence in listings.reviewFlagDetails, e.g.
+ * {duplicate_photo: {matchedListingId, distance},
+ *  price_below_market: {median, sampleSize}}. */
+export interface ReviewFlagDetail {
+  matchedListingId?: string;
+  distance?: number;
+  median?: number;
+  sampleSize?: number;
+}
+
+/** Minimal user summary, users/{uid} in Firestore. The rating and sales
+ * aggregates are server-written (submitRating / order completion). */
 export interface UserLite {
   id: string;
   name: string;
@@ -35,11 +58,19 @@ export interface UserLite {
   role: 'buyer' | 'seller' | 'admin';
   kycStatus: KycStatus;
   verifiedSeller: boolean;
+  /** Average star rating, 0 when the user has no ratings yet. */
+  ratingAvg?: number;
+  ratingCount?: number;
+  completedSales?: number;
+  completedPurchases?: number;
+  banned?: boolean;
 }
 
 /** Full user row for the Users page (users/{uid}). */
 export interface AdminUser extends UserLite {
   kycNote?: string;
+  bannedAt?: string; // ISO
+  banReason?: string;
   createdAt: string; // ISO
 }
 
@@ -55,6 +86,24 @@ export interface Listing {
   status: ListingStatus;
   photos: string[];
   videoUrl?: string;
+  /** Poster frame for the listing video. */
+  videoPosterUrl?: string;
+  videoDurationSec?: number;
+  /** One 64-bit dHash per photo (16-char hex), computed client-side. */
+  photoHashes?: string[];
+  /** Server-written automated check flags; empty/absent on legacy rows. */
+  reviewFlags?: ReviewFlag[];
+  reviewFlagDetails?: Record<string, ReviewFlagDetail>;
+  /** Last 4 chars of the serial, e.g. "....1234". The full serial lives
+   * only in listings/{id}/private/details and is never shown here. */
+  serialMasked?: string;
+  /** True when the pickup point came from a GPS fix, false for manual
+   * entry, absent on legacy listings. */
+  locationVerified?: boolean;
+  city?: string;
+  /** Price before the last edit, for price-drop display. */
+  previousPrice?: number;
+  priceUpdatedAt?: string; // ISO
   sellerId: string;
   seller: UserLite;
   rejectionReason?: string;
@@ -75,6 +124,33 @@ export interface DeliveryAddress {
   city?: string;
   state?: string;
   pincode?: string;
+}
+
+/** One entry of orders.statusHistory, appended by the backend on every
+ * status or paymentStatus transition. */
+export interface OrderStatusHistoryEntry {
+  status: string;
+  at: string; // ISO
+  by: string; // system | buyer | seller | admin | courier
+  note?: string;
+}
+
+/** orders.fees map, computed server-side at checkout (all INR). */
+export interface OrderFees {
+  promoActive?: boolean;
+  sellerPct?: number;
+  buyerPct?: number;
+  gstPct?: number;
+  sellerCommission?: number;
+  sellerCommissionGst?: number;
+  buyerFee?: number;
+  buyerFeeGst?: number;
+  deliveryFlat?: number;
+  deliveryBuyerShare?: number;
+  deliverySellerShare?: number;
+  tds?: number;
+  sellerPayout?: number;
+  buyerTotal?: number;
 }
 
 export interface Order {
@@ -119,7 +195,22 @@ export interface Order {
   /** Estimated delivery, as returned by Shiprocket (human date string). */
   etd?: string;
   trackingNote?: string;
-  /** First delivery (ISO), starts the 72-hour support window. */
+  /** End of the 24 hour payment window (ISO). */
+  paymentDeadline?: string;
+  paidAt?: string; // ISO
+  /** payment_timeout | seller_cancelled, when the order was cancelled. */
+  cancelReason?: string;
+  /** When the courier first marked the order delivered (ISO). */
+  courierDeliveredAt?: string;
+  /** When the buyer confirmed receipt (ISO). */
+  buyerConfirmedAt?: string;
+  /** How delivery was proven: buyer_confirmed | courier_timeout. */
+  deliveryProof?: 'buyer_confirmed' | 'courier_timeout';
+  /** Full transition timeline; absent on orders placed before history
+   * tracking shipped. */
+  statusHistory?: OrderStatusHistoryEntry[];
+  /** First delivery (ISO), starts the 72-hour support window. Set at
+   * buyer confirmation, or courierDeliveredAt + 48h by the sweep. */
   deliveredAt?: string;
   /** Delivery-report state: open, resolved, or absent. */
   disputeStatus?: string;
@@ -133,6 +224,8 @@ export interface Order {
   /** 'refunded' when a report resolved in the buyer's favor. */
   refundStatus?: string;
   refundReference?: string;
+  /** Full fee breakdown from checkout; absent until checkout fills it. */
+  fees?: OrderFees;
   /** What the buyer paid in total (item + fees + delivery share). */
   buyerTotal?: number;
   /** What the seller receives (price minus commission, GST, delivery
@@ -242,6 +335,40 @@ export interface AppConfig {
   fees: FeeConfig | null;
   delivery: DeliveryConfig | null;
   appVersion: AppVersionConfig | null;
+}
+
+/** ratings/{orderId}_{raterUid}, written only by the submitRating
+ * callable. Admins moderate via the hideRating callable. */
+export interface Rating {
+  id: string;
+  orderId: string;
+  listingId: string;
+  listingTitle: string;
+  raterUid: string;
+  raterName: string;
+  rateeUid: string;
+  rateeName: string;
+  raterRole: 'buyer' | 'seller';
+  stars: number; // 1..5
+  text?: string;
+  hidden: boolean;
+  createdAt: string; // ISO
+}
+
+/** bannedIdentities/{id}, written by the banUser callable. Holds only
+ * hashes: the raw phone and Aadhaar values are never stored or shown. */
+export interface BannedIdentity {
+  id: string;
+  /** sha256 hex of the E.164 phone with prefix "trega-phone:". */
+  phoneHash: string;
+  /** Existing KYC fingerprint value, or null when the user had none. */
+  aadhaarFingerprint?: string | null;
+  uid: string;
+  userName?: string;
+  reason?: string;
+  bannedBy?: string;
+  bannedAt: string; // ISO
+  active: boolean;
 }
 
 /** campaigns/{id}, one broadcast push, written by the sendCampaign callable. */

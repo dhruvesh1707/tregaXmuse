@@ -629,3 +629,104 @@ String composeDescription(
   }
   return parts.join(' ');
 }
+
+/// Categories whose items carry a serial number or IMEI worth
+/// capturing: it lets the server flag the same device listed by two
+/// sellers, and lets a buyer match the delivered unit to the
+/// listing. Category ids match the seed in `FIRESTORE_MODEL.md`.
+const serialCategoryIds = <String>{
+  'mobiles',
+  'laptops',
+  'cameras',
+  'gaming',
+};
+
+/// True when the sell flow should ask for a serial number or IMEI.
+bool categoryNeedsSerial(String? categoryId) =>
+    categoryId != null && serialCategoryIds.contains(categoryId);
+
+/// Field label for the serial input: phones ask for the IMEI,
+/// everything else for the serial number.
+String serialFieldLabel(String? categoryId) =>
+    categoryId == 'mobiles' ? 'IMEI number' : 'Serial number';
+
+/// Short help text under the serial field, telling the seller
+/// where to find the number.
+String serialFieldHint(String? categoryId) {
+  switch (categoryId) {
+    case 'mobiles':
+      return 'Dial *#06# on the phone to see its IMEI.';
+    case 'laptops':
+      return 'Printed on the sticker under the laptop, or in Settings.';
+    case 'cameras':
+      return 'Printed on the camera body, usually near the battery door.';
+    case 'gaming':
+      return 'Printed on the console or controller label.';
+    default:
+      return 'Printed on the device label.';
+  }
+}
+
+/// Normalizes a typed serial: trims, removes spaces, uppercases.
+/// The stored value and every comparison use this form.
+String normalizeSerial(String raw) =>
+    raw.replaceAll(RegExp(r'\s+'), '').toUpperCase();
+
+/// Validates a serial or IMEI for [categoryId]. Returns a
+/// seller-facing error message, or null when valid.
+///
+/// Mobiles: exactly 15 digits passing the Luhn check every real
+/// IMEI carries. Other categories: 5 to 30 characters, letters,
+/// digits and dashes. The check proves the format is plausible,
+/// never that the device is genuine; copy must say no more.
+String? validateSerial(String? categoryId, String raw) {
+  final value = normalizeSerial(raw);
+  if (categoryId == 'mobiles') {
+    if (value.isEmpty) {
+      return 'Enter the phone IMEI. Dial *#06# to see it.';
+    }
+    if (!RegExp(r'^[0-9]{15}$').hasMatch(value)) {
+      return 'An IMEI is exactly 15 digits. Dial *#06# to check it.';
+    }
+    if (!imeiPassesLuhn(value)) {
+      return 'That IMEI does not look right. Dial *#06# and copy it exactly.';
+    }
+    return null;
+  }
+  if (value.isEmpty) {
+    return 'Enter the serial number from the device label.';
+  }
+  if (value.length < 5 || value.length > 30) {
+    return 'Serial numbers are 5 to 30 characters. Check the device label.';
+  }
+  if (!RegExp(r'^[A-Z0-9-]+$').hasMatch(value)) {
+    return 'Use only letters, numbers and dashes, exactly as printed.';
+  }
+  return null;
+}
+
+/// Luhn check digit validation, the checksum built into every
+/// IMEI. Digits are summed from the right, doubling every second
+/// digit; a valid IMEI sums to a multiple of 10.
+bool imeiPassesLuhn(String imei) {
+  if (!RegExp(r'^[0-9]{15}$').hasMatch(imei)) return false;
+  var sum = 0;
+  for (var i = 0; i < imei.length; i++) {
+    var digit = int.parse(imei[imei.length - 1 - i]);
+    if (i.isOdd) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+  }
+  return sum % 10 == 0;
+}
+
+/// Public display form of a serial: only the last 4 characters,
+/// e.g. "....1234". The full value never reaches the public
+/// listing doc.
+String maskSerial(String raw) {
+  final value = normalizeSerial(raw);
+  if (value.length <= 4) return '....$value';
+  return '....${value.substring(value.length - 4)}';
+}

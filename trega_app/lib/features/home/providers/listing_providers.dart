@@ -88,8 +88,16 @@ class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
         'categoryId': l.product.categoryId,
         'condition': l.product.condition.wireValue,
         'photos': l.product.imageUrls,
+        'videoUrl': l.product.videoUrl,
+        'videoPosterUrl': l.product.videoPosterUrl,
+        'videoDurationSec': l.product.videoDurationSec,
         'sellerId': l.seller.id,
         'price': l.price,
+        'previousPrice': l.previousPrice,
+        'serialMasked': l.serialMasked,
+        'pickupLatApprox': l.pickupLatApprox,
+        'pickupLngApprox': l.pickupLngApprox,
+        'locationVerified': l.locationVerified,
         'negotiable': l.negotiable,
         'status': l.status.name,
         'createdAt': l.createdAt.toIso8601String(),
@@ -113,6 +121,9 @@ class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
         imageUrls:
             (j['photos'] as List?)?.whereType<String>().toList() ??
                 const [],
+        videoUrl: j['videoUrl'] as String?,
+        videoPosterUrl: j['videoPosterUrl'] as String?,
+        videoDurationSec: (j['videoDurationSec'] as num?)?.toInt(),
       ),
       seller: AppUser(
         id: j['sellerId'] as String? ?? '',
@@ -120,6 +131,11 @@ class LiveListingsNotifier extends AsyncNotifier<List<Listing>> {
         phone: '',
       ),
       price: (j['price'] as num? ?? 0).toDouble(),
+      previousPrice: (j['previousPrice'] as num?)?.toDouble(),
+      serialMasked: j['serialMasked'] as String?,
+      pickupLatApprox: (j['pickupLatApprox'] as num?)?.toDouble(),
+      pickupLngApprox: (j['pickupLngApprox'] as num?)?.toDouble(),
+      locationVerified: j['locationVerified'] as bool? ?? false,
       negotiable: j['negotiable'] as bool? ?? true,
       status: ListingStatusLabel.fromWire(j['status'] as String? ?? ''),
       createdAt:
@@ -167,4 +183,186 @@ final unreadNotificationsProvider = StreamProvider<int>((ref) {
       .watch(firestoreServiceProvider)
       .watchNotifications(user.uid)
       .map((items) => items.where((n) => !n.read).length);
+});
+
+// ------------------------------------------------------------ feed filters
+
+/// Client-side feed filters: price range, condition, city, category.
+///
+/// Firestore cannot compose these cheaply at this catalog size (the
+/// feed is capped at 50 live listings), so filtering happens in
+/// memory over the fetched feed. Every screen that shows a listing
+/// grid applies the same [applyFeedFilter], so "Under 10k, Like New,
+/// Pune" means the same thing on Home, Search and Category.
+class FeedFilter {
+  final double? minPrice;
+  final double? maxPrice;
+  final Condition? condition;
+
+  /// Display city as stored on listings; compared case-insensitively.
+  final String? city;
+  final String? categoryId;
+
+  const FeedFilter({
+    this.minPrice,
+    this.maxPrice,
+    this.condition,
+    this.city,
+    this.categoryId,
+  });
+
+  static const _unset = Object();
+
+  FeedFilter copyWith({
+    Object? minPrice = _unset,
+    Object? maxPrice = _unset,
+    Object? condition = _unset,
+    Object? city = _unset,
+    Object? categoryId = _unset,
+  }) {
+    return FeedFilter(
+      minPrice:
+          identical(minPrice, _unset) ? this.minPrice : minPrice as double?,
+      maxPrice:
+          identical(maxPrice, _unset) ? this.maxPrice : maxPrice as double?,
+      condition: identical(condition, _unset)
+          ? this.condition
+          : condition as Condition?,
+      city: identical(city, _unset) ? this.city : city as String?,
+      categoryId: identical(categoryId, _unset)
+          ? this.categoryId
+          : categoryId as String?,
+    );
+  }
+
+  bool get isActive =>
+      minPrice != null ||
+      maxPrice != null ||
+      condition != null ||
+      (city != null && city!.trim().isNotEmpty) ||
+      (categoryId != null && categoryId!.isNotEmpty);
+
+  bool matches(Listing l) {
+    if (minPrice != null && l.price < minPrice!) return false;
+    if (maxPrice != null && l.price > maxPrice!) return false;
+    if (condition != null && l.product.condition != condition) {
+      return false;
+    }
+    if (city != null && city!.trim().isNotEmpty) {
+      if (l.city.trim().toLowerCase() != city!.trim().toLowerCase()) {
+        return false;
+      }
+    }
+    if (categoryId != null && categoryId!.isNotEmpty) {
+      if (l.product.categoryId != categoryId) return false;
+    }
+    return true;
+  }
+}
+
+/// Applies [filter] to an already-fetched listing list.
+List<Listing> applyFeedFilter(List<Listing> listings, FeedFilter filter) {
+  if (!filter.isActive) return listings;
+  return listings.where(filter.matches).toList();
+}
+
+/// Home feed filter state. Search and Category keep their own local
+/// state so a filter set while searching does not silently follow
+/// the user back to the home feed.
+final feedFilterProvider = StateProvider<FeedFilter>(
+  (ref) => const FeedFilter(),
+);
+
+/// Distinct cities present in a listing list, sorted, for the city
+/// filter chips. Derived from real feed data, never a hardcoded
+/// list that could offer cities with nothing in them.
+List<String> feedCities(List<Listing> listings) {
+  final seen = <String, String>{};
+  for (final l in listings) {
+    final city = l.city.trim();
+    if (city.isEmpty) continue;
+    seen[city.toLowerCase()] = city;
+  }
+  final cities = seen.values.toList()..sort();
+  return cities;
+}
+
+// ------------------------------------------------------- recently viewed
+
+/// Recently viewed listing ids, newest first, capped at 20.
+///
+/// Stored on-device only (shared_preferences): viewing history is
+/// the buyer's own business and never leaves the phone. The detail
+/// screen records on open; Home reads and resolves the ids.
+class RecentlyViewedStore {
+  static const _key = 'trega_recently_viewed_v1';
+  static const _max = 20;
+
+  static Future<List<String>> readIds() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getStringList(_key) ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<void> record(String listingId) async {
+    if (listingId.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ids = (prefs.getStringList(_key) ?? const <String>[])
+          .where((id) => id != listingId)
+          .toList();
+      ids.insert(0, listingId);
+      await prefs.setStringList(_key, ids.take(_max).toList());
+    } catch (_) {
+      // Viewing history must never break the detail page.
+    }
+  }
+
+  static Future<void> clear() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_key);
+    } catch (_) {
+      // Nothing to surface: the row simply stays as it was.
+    }
+  }
+}
+
+/// Recently viewed listings, resolved by id against Firestore.
+///
+/// Each id is fetched directly (bounded at 20 reads) and only live
+/// listings are kept, in viewed order, so a sold or removed item
+/// drops out of the row instead of opening a dead page. A single
+/// failed read skips that id; the row is a convenience, the feed
+/// below it carries the real error states.
+final recentlyViewedProvider = FutureProvider<List<Listing>>((ref) async {
+  final ids = await RecentlyViewedStore.readIds();
+  if (ids.isEmpty) return const [];
+  final db = ref.watch(firestoreProvider);
+  final uid = ref.watch(currentUidProvider);
+  final docs = await Future.wait(
+    ids.map((id) async {
+      try {
+        return await db.collection('listings').doc(id).get();
+      } catch (_) {
+        return null;
+      }
+    }),
+  );
+  final listings = <Listing>[];
+  for (var i = 0; i < ids.length; i++) {
+    final doc = docs[i];
+    final data = doc?.data();
+    if (doc == null || !doc.exists || data == null) continue;
+    final listing = ListingFirestore.fromFirestore(
+      data,
+      ids[i],
+      currentUid: uid,
+    );
+    if (listing.status == ListingStatus.live) listings.add(listing);
+  }
+  return listings;
 });

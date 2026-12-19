@@ -60,6 +60,11 @@ const DEFAULT_RULES: Record<string, RateLimitRule> = {
   shipmentRetry: { limit: 20, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   disputes: { limit: 10, windowSec: 3600, blockBaseSec: 300, blockMaxSec: 3600 },
   parcelInfo: { limit: 20, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
+  // Feature build 2026-12-19 tiers.
+  ratings: { limit: 20, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
+  deliveryConfirm: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
+  savedSearches: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
+  listingEdit: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
 };
 
 /**

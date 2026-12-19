@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/location/location_capture.dart';
+import '../../../core/location/pickup_location_section.dart';
 import '../../../core/models/saved_address.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_shadows.dart';
@@ -27,6 +29,7 @@ class SavedAddressesScreen extends ConsumerWidget {
     final cityController = TextEditingController();
     final stateController = TextEditingController();
     final pinController = TextEditingController();
+    PickupLocationData? pickupLocation;
     var saving = false;
     String? error;
 
@@ -101,6 +104,20 @@ class SavedAddressesScreen extends ConsumerWidget {
                     labelText: 'State',
                   ),
                 ),
+                const SizedBox(height: 16),
+                PickupLocationSection(
+                  value: pickupLocation,
+                  onChanged: (value) {
+                    setDialogState(() {
+                      pickupLocation = value;
+                      error = null;
+                    });
+                  },
+                  cityController: cityController,
+                  stateController: stateController,
+                  pinController: pinController,
+                  onAddressEdited: () => setDialogState(() {}),
+                ),
                 if (error != null) ...[
                   const SizedBox(height: 8),
                   Text(error!,
@@ -138,6 +155,11 @@ class SavedAddressesScreen extends ConsumerWidget {
                             'Enter a valid 6-digit PIN code.',);
                         return;
                       }
+                      if (pickupLocation == null) {
+                        setDialogState(() => error =
+                            'Confirm the pickup location: use GPS, or choose manual entry.',);
+                        return;
+                      }
                       setDialogState(() {
                         saving = true;
                         error = null;
@@ -154,6 +176,13 @@ class SavedAddressesScreen extends ConsumerWidget {
                             state: state,
                             pincode: pin,
                             createdAt: DateTime.now(),
+                            lat: pickupLocation?.lat,
+                            lng: pickupLocation?.lng,
+                            accuracyM: pickupLocation?.accuracyM,
+                            locationVerified:
+                                pickupLocation?.verified ?? false,
+                            locationCapturedAt:
+                                pickupLocation?.capturedAt,
                           ),
                         );
                         if (!ctx.mounted) return;
@@ -272,8 +301,10 @@ class SavedAddressesScreen extends ConsumerWidget {
                           overflow: TextOverflow.ellipsis,
                         ),
                         subtitle: Text(
-                          a.fullAddress,
-                          maxLines: 2,
+                          a.locationVerified
+                              ? '${a.fullAddress}\nGPS location saved'
+                              : a.fullAddress,
+                          maxLines: 3,
                           overflow: TextOverflow.ellipsis,
                         ),
                         trailing: IconButton(

@@ -41,7 +41,11 @@
  * Tracking updates arrive on the `courierTracking` webhook (panel
  * configured, `x-api-key` token auth, no HMAC) and move the order
  * forward through pickup_scheduled, picked_up, in_transit,
- * out_for_delivery, delivered.
+ * out_for_delivery, delivered. Courier delivery stamps
+ * `courierDeliveredAt` only: `deliveredAt` (the 72 hour support
+ * window start) is set when the buyer confirms delivery, or by the
+ * hourly auto-confirm sweep 48 hours later. See orderHistory.ts
+ * for the shared window math.
  * The webhook URL must not contain `shiprocket`, `kartrocket`, `sr`
  * or `kr`, which is why the function is named `courierTracking`.
  *
@@ -80,6 +84,12 @@ import {
   SHIPROCKET_BASE,
 } from "./config";
 import { queueNotification, NotificationType } from "./notify";
+import {
+  appendStatusHistory,
+  assertForwardTransition,
+  ORDER_STATUS_RANK,
+  statusHistoryUpdate,
+} from "./orderHistory";
 import { assertDocId } from "./validate";
 
 type AddressMap = {
@@ -792,18 +802,36 @@ async function runShipmentSteps(orderId: string): Promise<void> {
     shipmentError: admin.firestore.FieldValue.delete(),
     ...(pickupDate ? { pickupScheduledDate: pickupDate } : {}),
     trackingNote: `Pickup scheduled with ${courierName}, AWB ${awbCode}`,
+    ...statusHistoryUpdate([
+      {
+        status: "shipment_booked",
+        by: "system",
+        note: `Shipment booked with ${courierName}. AWB ${awbCode}.`,
+      },
+      ...(currentStatus === "placed"
+        ? [
+            {
+              status: "pickup_scheduled",
+              by: "system" as const,
+              note: pickupDate
+                ? `Pickup scheduled for ${pickupDate}.`
+                : "Pickup scheduled with the seller.",
+            },
+          ]
+        : []),
+    ]),
   };
   if (currentStatus === "placed") update.status = "pickup_scheduled";
   const batch = db.batch();
   batch.update(orderRef, update);
   queueNotification(batch, buyerId, {
-    type: NotificationType.shipmentUpdate,
-    title: "Pickup scheduled",
-    body: `Your order is being picked up. AWB ${awbCode}.`,
+    type: NotificationType.shipmentBooked,
+    title: "Shipment booked",
+    body: `Your order is booked for pickup. AWB ${awbCode}.`,
     data: { orderId },
   });
   queueNotification(batch, sellerId, {
-    type: NotificationType.shipmentUpdate,
+    type: NotificationType.shipmentBooked,
     title: "Courier pickup scheduled",
     body: `Keep "${title}" packed and ready. AWB ${awbCode}.`,
     data: { orderId },
@@ -834,6 +862,13 @@ export async function createShipmentForOrder(
     if (d.paymentStatus !== "SUCCESS") return "not_paid";
     const st = d.shipmentStatus as string | undefined;
     if (st === "creating" || st === "pickup_scheduled") return "already";
+    // Explicit AWB guard: an order that already carries an AWB has a
+    // booked shipment. Booking again would debit the wallet twice
+    // for one parcel, so this is a hard skip, independent of the
+    // shipmentStatus checks above.
+    if (typeof d.awbCode === "string" && d.awbCode.trim() !== "") {
+      return "already";
+    }
     if (d.deliveryType === "express") {
       // Express orders are fulfilled manually via Shiprocket Quick.
       // Mark manual so the admin panel shows the Quick instruction;
@@ -841,6 +876,11 @@ export async function createShipmentForOrder(
       tx.update(orderRef, {
         shipmentStatus: "manual",
         shipmentError: admin.firestore.FieldValue.delete(),
+        ...statusHistoryUpdate({
+          status: "shipment_manual",
+          by: "system",
+          note: "Express order. The Trega team books the courier manually.",
+        }),
       });
       return "manual_express";
     }
@@ -863,10 +903,32 @@ export async function createShipmentForOrder(
   } catch (e) {
     const message = e instanceof Error ? e.message : "Unknown shipment error";
     logger.error("Shiprocket shipment failed", { orderId, message });
-    await orderRef.update({
+    const failBatch = db.batch();
+    failBatch.update(orderRef, {
       shipmentStatus: "failed",
       shipmentError: message.slice(0, 500),
+      ...statusHistoryUpdate({
+        status: "shipment_failed",
+        by: "system",
+        // Generic note only: raw provider errors stay in
+        // shipmentError for the admin, never in party-visible history.
+        note: "Shipment booking failed. Support will retry the booking.",
+      }),
     });
+    // Tell the seller once per failed attempt: they are holding the
+    // parcel. The buyer sees "Shipment is being arranged" on the
+    // tracking screen instead of a worrying push.
+    const failedSnap = await orderRef.get();
+    const failedSellerId = failedSnap.data()?.sellerId as string | undefined;
+    if (failedSellerId) {
+      queueNotification(failBatch, failedSellerId, {
+        type: NotificationType.shipmentUpdate,
+        title: "Shipment booking needs support",
+        body: "Courier booking for your order did not go through. Keep the parcel packed, support will retry the booking.",
+        data: { orderId },
+      });
+    }
+    await failBatch.commit();
     return { created: false, reason: message };
   }
 }
@@ -909,6 +971,11 @@ export async function onOrderPaidHandler(
       batch.update(orderRef, {
         shipmentStatus: "manual",
         shipmentError: admin.firestore.FieldValue.delete(),
+        ...statusHistoryUpdate({
+          status: "shipment_manual",
+          by: "system",
+          note: "Express order. The Trega team books the courier manually.",
+        }),
       });
     } else {
       batch.update(orderRef, {
@@ -916,6 +983,11 @@ export async function onOrderPaidHandler(
         parcelDeadline: admin.firestore.Timestamp.fromMillis(
           Date.now() + PARCEL_HOLD_MS
         ),
+        ...statusHistoryUpdate({
+          status: "awaiting_parcel",
+          by: "system",
+          note: "Waiting for the seller to add parcel details.",
+        }),
       });
     }
     if (sellerId) {
@@ -1011,7 +1083,40 @@ export async function submitParcelInfoHandler(
     );
   }
 
-  await orderRef.update({ weightKg, lengthCm, breadthCm, heightCm });
+  // Idempotent resubmit: the same four values again (double tap,
+  // retried call) must not duplicate the confirmation or history.
+  const unchanged =
+    order.weightKg === weightKg &&
+    order.lengthCm === lengthCm &&
+    order.breadthCm === breadthCm &&
+    order.heightCm === heightCm;
+  if (!unchanged) {
+    const parcelBatch = db.batch();
+    parcelBatch.update(orderRef, {
+      weightKg,
+      lengthCm,
+      breadthCm,
+      heightCm,
+      ...statusHistoryUpdate({
+        status: "parcel_info_received",
+        by: "seller",
+        note: `Parcel details received: ${weightKg} kg, ${lengthCm} x ${breadthCm} x ${heightCm} cm.`,
+      }),
+    });
+    // Confirm receipt to the seller. Before this, submitting parcel
+    // details was silent until the shipment booked, so a seller who
+    // closed the app had no record that the answer landed.
+    queueNotification(parcelBatch, uid, {
+      type: NotificationType.parcelInfoReceived,
+      title: "Parcel details received",
+      body:
+        order.deliveryType === "express"
+          ? "Thanks, your parcel details are saved. The team will book the quick delivery."
+          : "Thanks, your parcel details are saved. Courier booking will proceed now.",
+      data: { orderId },
+    });
+    await parcelBatch.commit();
+  }
 
   let shipmentCreated = false;
   if (
@@ -1054,6 +1159,26 @@ export async function shipAwaitingParcelsHandler(): Promise<{
       )?.toMillis?.() ?? 0;
     if (deadlineMs === 0 || deadlineMs > now) continue;
     attempted++;
+    // Record the fallback before booking, so the timeline explains
+    // why standard parcel sizes were used even if booking then
+    // fails and support retries it. Guarded so an order stuck in
+    // awaiting_parcel (for example Shiprocket unconfigured) does
+    // not collect one entry per hourly run.
+    const existingHistory = doc.data().statusHistory as
+      | Array<{ status?: string }>
+      | undefined;
+    const alreadyRecorded = (existingHistory ?? []).some(
+      (entry) => entry.status === "parcel_deadline_passed"
+    );
+    if (!alreadyRecorded) {
+      const deadlineBatch = db.batch();
+      appendStatusHistory(deadlineBatch, doc.ref, {
+        status: "parcel_deadline_passed",
+        by: "system",
+        note: "The parcel deadline passed. Booking proceeds with standard parcel sizes for the category.",
+      });
+      await deadlineBatch.commit();
+    }
     const result = await createShipmentForOrder(doc.id);
     if (result.created) shipped++;
   }
@@ -1084,6 +1209,18 @@ export async function retryShipmentHandler(
     if (d.paymentStatus !== "SUCCESS") return "not_paid";
     const st = d.shipmentStatus as string | undefined;
     if (st !== "failed" && st !== "awaiting_parcel") return "not_failed";
+    // A completed booking (AWB assigned and pickup requested) is
+    // never rebooked. A partial booking with an AWB but a failed
+    // pickup request resumes at the pickup step inside
+    // runShipmentSteps, which skips the stored AWB, so the wallet
+    // is never debited twice.
+    if (
+      typeof d.awbCode === "string" &&
+      d.awbCode.trim() !== "" &&
+      d.shipmentStep === "done"
+    ) {
+      return "not_failed";
+    }
     if (!credentials()) return "not_configured";
     tx.update(ref, {
       shipmentStatus: "creating",
@@ -1112,27 +1249,36 @@ export async function retryShipmentHandler(
     return { ok: true };
   } catch (e) {
     const message = e instanceof Error ? e.message : "Unknown shipment error";
-    await ref.update({
+    const retryFailBatch = db.batch();
+    retryFailBatch.update(ref, {
       shipmentStatus: "failed",
       shipmentError: message.slice(0, 500),
+      ...statusHistoryUpdate({
+        status: "shipment_failed",
+        by: "admin",
+        note: "Shipment booking failed again. Support will retry the booking.",
+      }),
     });
+    const retrySnap = await ref.get();
+    const retrySellerId = retrySnap.data()?.sellerId as string | undefined;
+    if (retrySellerId) {
+      queueNotification(retryFailBatch, retrySellerId, {
+        type: NotificationType.shipmentUpdate,
+        title: "Shipment booking needs support",
+        body: "Courier booking for your order did not go through again. Keep the parcel packed, support will retry the booking.",
+        data: { orderId },
+      });
+    }
+    await retryFailBatch.commit();
     throw new HttpsError("internal", `Shipment retry failed: ${message}`);
   }
 }
 
 // ------------------------------------------------------------- webhook ---
 
-/** Forward-only rank for order statuses; terminal states rank highest. */
-const STATUS_RANK: Record<string, number> = {
-  placed: 0,
-  pickup_scheduled: 1,
-  picked_up: 2,
-  in_transit: 3,
-  out_for_delivery: 4,
-  delivered: 5,
-  cancelled: 99,
-  returned: 99,
-};
+/** Forward-only rank for order statuses, shared with the app-facing
+ * history helpers in orderHistory.ts. Terminal states rank highest. */
+const STATUS_RANK: Record<string, number> = ORDER_STATUS_RANK;
 
 /** Shiprocket order status_code to Trega order status. */
 const SR_STATUS_MAP: Record<number, string> = {
@@ -1229,66 +1375,166 @@ export async function handleShiprocketWebhook(
     const d = snap.data() as Record<string, unknown>;
     const current = String(d.status ?? "placed");
     const update: Record<string, unknown> = {};
+    const history: Array<{
+      status: string;
+      by: "courier";
+      note?: string;
+    }> = [];
     if (note) update.trackingNote = note.slice(0, 500);
     if (etd) update.etd = etd;
     if (courierName && !d.courierName) update.courierName = courierName;
-    if (statusId === 14) {
-      update.shipmentError =
-        "Pickup error reported by the courier, check the Shiprocket panel.";
-    }
-    if (mapped && mapped !== current) {
-      const terminal =
-        current === "delivered" ||
-        current === "cancelled" ||
-        current === "returned";
-      const curRank = STATUS_RANK[current] ?? 0;
-      const newRank = STATUS_RANK[mapped] ?? 0;
-      if (!terminal && (newRank > curRank || newRank === 99)) {
-        update.status = mapped;
-      }
-    }
-    if (Object.keys(update).length > 0) tx.update(orderRef, update);
-    if (update.status === "delivered") {
-      // First delivery stamps the clock the 72-hour support window runs
-      // on, and opens the settlement record. Set-once: a later status
-      // change must never restart the window or the payout. (The admin
-      // manual-update path stamps the same fields; whichever delivers
-      // first wins, the other sees them already set.)
-      if (!d.deliveredAt) {
-        tx.update(orderRef, {
-          deliveredAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-      }
-      if (!d.settlementStatus) {
-        tx.update(orderRef, { settlementStatus: "pending" });
-      }
+
+    const buyerId = String(d.buyerId ?? "");
+    const sellerId = String(d.sellerId ?? "");
+    const notify = (
+      uid: string,
+      type: string,
+      title: string,
+      body: string
+    ): void => {
+      if (!uid) return;
       tx.set(
-        db
-          .collection("users")
-          .doc(String(d.buyerId))
-          .collection("notifications")
-          .doc(),
-        notificationDoc(
-          NotificationType.shipmentUpdate,
-          "Order delivered",
-          "Your order has been delivered. You have 72 hours to report a problem from the tracking screen.",
-          orderRef.id
-        )
+        db.collection("users").doc(uid).collection("notifications").doc(),
+        notificationDoc(type, title, body, orderRef.id)
+      );
+    };
+
+    // Pickup error (Shiprocket status 14) is not a status move. Record
+    // and tell the seller once per distinct error state: repeat scans
+    // with the same error must not re-notify.
+    const pickupError =
+      "Pickup error reported by the courier, check the Shiprocket panel.";
+    if (statusId === 14 && d.shipmentError !== pickupError) {
+      update.shipmentError = pickupError;
+      history.push({
+        status: "pickup_error",
+        by: "courier",
+        note: "The courier reported a pickup problem. Support is on it.",
+      });
+      notify(
+        sellerId,
+        NotificationType.shipmentUpdate,
+        "Courier pickup issue",
+        "The courier reported a pickup problem for your order. Keep the parcel packed, support is on it."
       );
     }
-    if (update.status === "returned") {
-      for (const uid of [String(d.buyerId), String(d.sellerId)]) {
-        tx.set(
-          db.collection("users").doc(uid).collection("notifications").doc(),
-          notificationDoc(
-            NotificationType.shipmentUpdate,
-            "Order returned",
-            "The shipment is on its way back to the seller.",
-            orderRef.id
-          )
+
+    // Forward-only: stale or repeated scans never move the order
+    // backward, and a terminal order (delivered, cancelled, returned)
+    // never moves again. assertForwardTransition encodes both rules.
+    if (mapped && assertForwardTransition(current, mapped, STATUS_RANK)) {
+      update.status = mapped;
+      history.push({
+        status: mapped,
+        by: "courier",
+        ...(note ? { note: note.slice(0, 500) } : {}),
+      });
+    }
+
+    if (update.status === "pickup_scheduled") {
+      // Booking normally sets this state and notifies with the AWB.
+      // This path covers orders moved here by the courier alone, so
+      // it uses the generic update type and never duplicates the
+      // shipment_booked notification.
+      notify(
+        buyerId,
+        NotificationType.shipmentUpdate,
+        "Pickup scheduled",
+        "Pickup is scheduled for your order."
+      );
+      notify(
+        sellerId,
+        NotificationType.shipmentUpdate,
+        "Courier pickup scheduled",
+        "Keep the parcel packed and ready for pickup."
+      );
+    }
+    if (update.status === "picked_up") {
+      notify(
+        buyerId,
+        NotificationType.pickedUp,
+        "Order picked up",
+        "Your order was picked up from the seller and is on its way."
+      );
+      notify(
+        sellerId,
+        NotificationType.pickedUp,
+        "Parcel picked up",
+        "The courier picked up your parcel. We will update you as it moves."
+      );
+    }
+    if (update.status === "in_transit") {
+      notify(
+        buyerId,
+        NotificationType.shipmentUpdate,
+        "Order in transit",
+        "Your order is in transit to your city."
+      );
+    }
+    if (update.status === "out_for_delivery") {
+      notify(
+        buyerId,
+        NotificationType.outForDelivery,
+        "Out for delivery",
+        "Your order is out for delivery. Please keep your phone reachable."
+      );
+    }
+    if (update.status === "delivered") {
+      // Delivery rule: courier delivery stamps courierDeliveredAt
+      // only. deliveredAt stays unset until the buyer confirms (or
+      // the 48 hour auto-confirm sweep fires), because deliveredAt
+      // starts the 72 hour support window. The settlement record
+      // opens as pending now so the hourly sweep can find the order.
+      // Legacy guard: an order that already carries deliveredAt
+      // (delivered under the old rule, or stamped by an admin) keeps
+      // it untouched and gets no confirm prompt.
+      if (!d.courierDeliveredAt && !d.deliveredAt) {
+        update.courierDeliveredAt =
+          admin.firestore.FieldValue.serverTimestamp();
+      }
+      if (!d.settlementStatus) {
+        update.settlementStatus = "pending";
+      }
+      if (!d.deliveredAt) {
+        notify(
+          buyerId,
+          NotificationType.deliveryConfirmNeeded,
+          "Confirm your delivery",
+          "The courier marked your order delivered. Open the order and confirm you received it. If you do not confirm within 48 hours, delivery confirms automatically. You can report a problem from the tracking screen."
+        );
+        notify(
+          sellerId,
+          NotificationType.shipmentUpdate,
+          "Order delivered",
+          "The courier marked your order delivered. We are waiting for the buyer to confirm receipt."
         );
       }
     }
+    if (update.status === "returned") {
+      for (const uid of [buyerId, sellerId]) {
+        notify(
+          uid,
+          NotificationType.shipmentUpdate,
+          "Order returned",
+          "The shipment is on its way back to the seller."
+        );
+      }
+    }
+    if (update.status === "cancelled") {
+      for (const uid of [buyerId, sellerId]) {
+        notify(
+          uid,
+          NotificationType.shipmentUpdate,
+          "Order cancelled",
+          "The courier cancelled this shipment. Open the order for details, or write to contact@trega.in."
+        );
+      }
+    }
+
+    if (history.length > 0) {
+      Object.assign(update, statusHistoryUpdate(history));
+    }
+    if (Object.keys(update).length > 0) tx.update(orderRef, update);
   });
   return { ok: true, status: 200 };
 }

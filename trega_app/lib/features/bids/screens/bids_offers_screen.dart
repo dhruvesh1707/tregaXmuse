@@ -1,3 +1,4 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
@@ -6,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/firebase/firebase_providers.dart';
 import '../../../core/firebase/functions_service.dart';
+import '../../../core/network/connectivity_service.dart';
+import '../../../core/widgets/offline_saved_banner.dart';
 import '../../../core/models/bid.dart';
 import '../../../core/models/listing.dart';
 import '../../../core/models/order.dart';
@@ -23,6 +26,7 @@ import '../../../core/widgets/trega_toast.dart';
 import '../../checkout/screens/checkout_screen.dart';
 import '../../listing_detail/screens/listing_detail_screen.dart';
 import '../../orders/screens/order_tracking_screen.dart';
+import '../../profile/screens/my_listings_screen.dart';
 
 /// Arguments for [BidsOffersScreen].
 class BidsOffersArgs {
@@ -120,9 +124,23 @@ class _BidsOffersScreenState extends ConsumerState<BidsOffersScreen>
           ],
         ),
       ),
-      body: TabBarView(
-        controller: _tabs,
+      body: Column(
         children: [
+          const OfflineSavedBanner(
+            message: 'You are offline, showing saved offers',
+          ),
+          if (uid != null)
+            _ActionCentre(
+              uid: uid,
+              nonce: _nonce,
+              onRetry: () => setState(() => _nonce++),
+              onOpenSellerTab: () => _tabs.animateTo(1),
+              onOpenBuyerTab: () => _tabs.animateTo(0),
+            ),
+          Expanded(
+            child: TabBarView(
+              controller: _tabs,
+              children: [
           _MyOffersTab(
             stream: uid == null ? null : service.watchMyBids(uid),
             ordersStream: uid == null ? null : service.watchMyOrders(uid),
@@ -135,6 +153,9 @@ class _BidsOffersScreenState extends ConsumerState<BidsOffersScreen>
                 uid == null ? null : service.watchSellerOrders(uid),
             nonce: _nonce,
             onRetry: () => setState(() => _nonce++),
+          ),
+              ],
+            ),
           ),
         ],
       ),
@@ -178,6 +199,63 @@ void _openTracking(BuildContext context, String orderId) {
     OrderTrackingScreen.routeName,
     arguments: orderId,
   );
+}
+
+DateTime? _rawDate(dynamic value) {
+  if (value is Timestamp) return value.toDate();
+  if (value is DateTime) return value;
+  if (value is String) return DateTime.tryParse(value);
+  if (value is int) return DateTime.fromMillisecondsSinceEpoch(value);
+  return null;
+}
+
+/// Short time-left text for a payment deadline.
+String _timeLeftText(DateTime deadline, DateTime now) {
+  final diff = deadline.difference(now);
+  if (diff.isNegative) return 'ended';
+  if (diff.inDays > 0) return '${diff.inDays}d ${diff.inHours % 24}h';
+  if (diff.inHours > 0) return '${diff.inHours}h ${diff.inMinutes % 60}m';
+  if (diff.inMinutes > 0) return '${diff.inMinutes}m';
+  return 'under a minute';
+}
+
+/// Inline load-failure banner with retry, used when a secondary
+/// stream (orders) fails while the main list still renders.
+class _InlineErrorBanner extends StatelessWidget {
+  final String message;
+  final VoidCallback onRetry;
+
+  const _InlineErrorBanner({required this.message, required this.onRetry});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.tileBackground,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.divider),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            PhosphorIconsRegular.warningCircle,
+            size: 18,
+            color: AppColors.warning,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          TextButton(onPressed: onRetry, child: const Text('Retry')),
+        ],
+      ),
+    );
+  }
 }
 
 /// True only when the buyer actually paid. An order doc existing is not
@@ -338,10 +416,14 @@ class _MyOffersTab extends ConsumerWidget {
         }
         final bids = snap.data ?? const <Bid>[];
         if (bids.isEmpty) {
-          return const EmptyState(
+          return EmptyState(
             icon: PhosphorIconsRegular.gavel,
             title: 'No offers yet',
-            subtitle: 'Make an offer on a listing and track it here.',
+            subtitle:
+                'Offers you send appear here. Make an offer on a listing and track it here.',
+            actionLabel: 'Browse listings',
+            onAction: () =>
+                Navigator.of(context).popUntil((route) => route.isFirst),
           );
         }
         // Orders load independently: the offers list never waits on them,
@@ -352,20 +434,32 @@ class _MyOffersTab extends ConsumerWidget {
           stream: ordersStream,
           builder: (context, orderSnap) {
             final ordersByBid = _ordersByBid(orderSnap.data ?? const <Order>[]);
-            return ListView.separated(
-              padding: const EdgeInsets.all(16),
-              itemCount: bids.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 12),
-              itemBuilder: (context, i) {
-                final bid = bids[i];
-                return Entrance(
-                  index: i % 6,
-                  child: _MyOfferCard(
-                    bid: bid,
-                    order: ordersByBid[bid.id],
+            return Column(
+              children: [
+                if (orderSnap.hasError)
+                  _InlineErrorBanner(
+                    message:
+                        'Payment states could not load. Your offers below may be out of date.',
+                    onRetry: onRetry,
                   ),
-                );
-              },
+                Expanded(
+                  child: ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: bids.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 12),
+                    itemBuilder: (context, i) {
+                      final bid = bids[i];
+                      return Entrance(
+                        index: i % 6,
+                        child: _MyOfferCard(
+                          bid: bid,
+                          order: ordersByBid[bid.id],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
             );
           },
         );
@@ -572,10 +666,14 @@ class _OffersReceivedTab extends ConsumerWidget {
         }
         final bids = snap.data ?? const <Bid>[];
         if (bids.isEmpty) {
-          return const EmptyState(
+          return EmptyState(
             icon: PhosphorIconsRegular.tray,
             title: 'No offers yet',
-            subtitle: 'Offers on your listings will appear here.',
+            subtitle:
+                'Offers on your listings will appear here. Keep your listings live and priced fairly to attract offers.',
+            actionLabel: 'View my listings',
+            onAction: () => Navigator.of(context)
+                .pushNamed(MyListingsScreen.routeName),
           );
         }
 
@@ -592,21 +690,33 @@ class _OffersReceivedTab extends ConsumerWidget {
           builder: (context, orderSnap) {
             final ordersByBid =
                 _ordersByBid(orderSnap.data ?? const <Order>[]);
-            return ListView.separated(
-              padding: const EdgeInsets.all(16),
-              itemCount: groups.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 16),
-              itemBuilder: (context, i) {
-                final entry = groups.entries.elementAt(i);
-                return Entrance(
-                  index: i % 6,
-                  child: _ListingOffersGroup(
-                    listingId: entry.key,
-                    bids: entry.value,
-                    ordersByBid: ordersByBid,
+            return Column(
+              children: [
+                if (orderSnap.hasError)
+                  _InlineErrorBanner(
+                    message:
+                        'Payment states could not load. Paid offers below may be out of date.',
+                    onRetry: onRetry,
                   ),
-                );
-              },
+                Expanded(
+                  child: ListView.separated(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: groups.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 16),
+                    itemBuilder: (context, i) {
+                      final entry = groups.entries.elementAt(i);
+                      return Entrance(
+                        index: i % 6,
+                        child: _ListingOffersGroup(
+                          listingId: entry.key,
+                          bids: entry.value,
+                          ordersByBid: ordersByBid,
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
             );
           },
         );
@@ -649,6 +759,15 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
 
   Future<void> _accept(
       BuildContext context, WidgetRef ref, Bid bid,) async {
+    if (isDeviceOffline) {
+      await showTregaToast(
+        context,
+        'You are offline. Connect to the internet and tap Accept again.',
+        title: 'Offline',
+        kind: TregaToastKind.error,
+      );
+      return;
+    }
     final buyer = await ref.read(firestoreServiceProvider).getUser(bid.buyerId);
     final buyerLabel =
         (buyer?.name.isNotEmpty ?? false) ? buyer!.name : 'the buyer';
@@ -703,8 +822,10 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
       if (context.mounted) {
         await showTregaToast(
           context,
-          functionsErrorMessage(e,
-              fallback: 'Could not accept the offer.',),
+          isNetworkError(e)
+              ? 'You are offline. Connect to the internet and tap Accept again.'
+              : functionsErrorMessage(e,
+                  fallback: 'Could not accept the offer.',),
           title: 'Something went wrong',
           kind: TregaToastKind.error,
         );
@@ -714,6 +835,15 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
 
   Future<void> _reject(
       BuildContext context, WidgetRef ref, Bid bid,) async {
+    if (isDeviceOffline) {
+      await showTregaToast(
+        context,
+        'You are offline. Connect to the internet and tap Reject again.',
+        title: 'Offline',
+        kind: TregaToastKind.error,
+      );
+      return;
+    }
     final confirmed = await showGlassDialog<bool>(
       context: context,
       builder: (context) => GlassDialog(
@@ -754,8 +884,10 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
       if (context.mounted) {
         await showTregaToast(
           context,
-          functionsErrorMessage(e,
-              fallback: 'Could not reject the offer.',),
+          isNetworkError(e)
+              ? 'You are offline. Connect to the internet and tap Reject again.'
+              : functionsErrorMessage(e,
+                  fallback: 'Could not reject the offer.',),
           title: 'Something went wrong',
           kind: TregaToastKind.error,
         );
@@ -765,6 +897,15 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
 
   Future<void> _cancelAcceptance(
       BuildContext context, WidgetRef ref, Bid bid,) async {
+    if (isDeviceOffline) {
+      await showTregaToast(
+        context,
+        'You are offline. Connect to the internet and try again.',
+        title: 'Offline',
+        kind: TregaToastKind.error,
+      );
+      return;
+    }
     final confirmed = await showGlassDialog<bool>(
       context: context,
       builder: (context) => GlassDialog(
@@ -811,8 +952,10 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
       if (context.mounted) {
         await showTregaToast(
           context,
-          functionsErrorMessage(e,
-              fallback: 'Could not cancel the acceptance.',),
+          isNetworkError(e)
+              ? 'You are offline. Connect to the internet and try again.'
+              : functionsErrorMessage(e,
+                  fallback: 'Could not cancel the acceptance.',),
           title: 'Something went wrong',
           kind: TregaToastKind.error,
         );
@@ -1204,6 +1347,497 @@ class _OfferRow extends StatelessWidget {
           ),
         ],
       ),
+      ),
+    );
+  }
+}
+
+// ── Action centre ─────────────────────────────────────────────────────────
+//
+// "Needs your action" sits above both tabs and gathers everything
+// waiting on the user, seller side and buyer side, each item tapping
+// through to the screen that resolves it. Streams are the existing
+// bid streams plus raw order queries (the workflow fields, payment
+// deadline and courier delivery, live on the order document).
+// Cached streams render offline under the saved-offers banner.
+
+class _ActionCentre extends ConsumerStatefulWidget {
+  final String uid;
+  final int nonce;
+  final VoidCallback onRetry;
+  final VoidCallback onOpenSellerTab;
+  final VoidCallback onOpenBuyerTab;
+
+  const _ActionCentre({
+    required this.uid,
+    required this.nonce,
+    required this.onRetry,
+    required this.onOpenSellerTab,
+    required this.onOpenBuyerTab,
+  });
+
+  @override
+  ConsumerState<_ActionCentre> createState() => _ActionCentreState();
+}
+
+class _ActionCentreState extends ConsumerState<_ActionCentre> {
+  bool _expanded = true;
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> _ordersStream(
+    String field,
+  ) {
+    return ref
+        .watch(firestoreProvider)
+        .collection('orders')
+        .where(field, isEqualTo: widget.uid)
+        .orderBy('createdAt', descending: true)
+        .limit(50)
+        .snapshots();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final service = ref.watch(firestoreServiceProvider);
+    return StreamBuilder<List<Bid>>(
+      key: ValueKey(widget.nonce),
+      stream: service.watchOffersReceived(widget.uid),
+      builder: (context, offersSnap) {
+        return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          key: ValueKey(widget.nonce),
+          stream: _ordersStream('sellerId'),
+          builder: (context, sellerOrdersSnap) {
+            return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              key: ValueKey(widget.nonce),
+              stream: _ordersStream('buyerId'),
+              builder: (context, buyerOrdersSnap) {
+                return _buildCentre(
+                  context,
+                  offersSnap: offersSnap,
+                  sellerOrdersSnap: sellerOrdersSnap,
+                  buyerOrdersSnap: buyerOrdersSnap,
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildCentre(
+    BuildContext context, {
+    required AsyncSnapshot<List<Bid>> offersSnap,
+    required AsyncSnapshot<QuerySnapshot<Map<String, dynamic>>>
+        sellerOrdersSnap,
+    required AsyncSnapshot<QuerySnapshot<Map<String, dynamic>>>
+        buyerOrdersSnap,
+  }) {
+    final textTheme = Theme.of(context).textTheme;
+    final hasError = offersSnap.hasError ||
+        sellerOrdersSnap.hasError ||
+        buyerOrdersSnap.hasError;
+    final loading = (offersSnap.connectionState == ConnectionState.waiting &&
+            !offersSnap.hasData) ||
+        (sellerOrdersSnap.connectionState == ConnectionState.waiting &&
+            !sellerOrdersSnap.hasData) ||
+        (buyerOrdersSnap.connectionState == ConnectionState.waiting &&
+            !buyerOrdersSnap.hasData);
+
+    final now = DateTime.now();
+    final openOffers = (offersSnap.data ?? const <Bid>[])
+        .where((bid) => bid.status == BidStatus.open)
+        .toList();
+    final sellerOrders = sellerOrdersSnap.data?.docs ?? const [];
+    final buyerOrders = buyerOrdersSnap.data?.docs ?? const [];
+
+    bool isToday(String? raw) {
+      final parsed = raw == null ? null : DateTime.tryParse(raw);
+      if (parsed == null) return false;
+      return parsed.year == now.year &&
+          parsed.month == now.month &&
+          parsed.day == now.day;
+    }
+
+    final parcelPending = sellerOrders
+        .where((doc) => doc.data()['shipmentStatus'] == 'awaiting_parcel')
+        .toList();
+    final pickups = sellerOrders
+        .where((doc) => doc.data()['status'] == 'pickup_scheduled')
+        .toList();
+    final pickupsToday = pickups
+        .where(
+          (doc) => isToday(doc.data()['pickupScheduledDate']?.toString()),
+        )
+        .toList();
+    final pickupsLater = pickups
+        .where(
+          (doc) => !isToday(doc.data()['pickupScheduledDate']?.toString()),
+        )
+        .toList();
+    final paymentsPending = buyerOrders.where((doc) {
+      final data = doc.data();
+      final paymentStatus = data['paymentStatus']?.toString();
+      return data['status'] == 'placed' &&
+          (paymentStatus == 'PENDING' ||
+              paymentStatus == 'FAILED' ||
+              paymentStatus == 'USER_DROPPED');
+    }).toList();
+    final deliveriesToConfirm = buyerOrders.where((doc) {
+      final data = doc.data();
+      return data['status'] == 'delivered' &&
+          _rawDate(data['courierDeliveredAt']) != null &&
+          _rawDate(data['buyerConfirmedAt']) == null &&
+          _rawDate(data['deliveredAt']) == null;
+    }).toList();
+
+    final total = openOffers.length +
+        parcelPending.length +
+        pickups.length +
+        paymentsPending.length +
+        deliveriesToConfirm.length;
+
+    final groups = <Widget>[];
+    if (openOffers.isNotEmpty) {
+      groups.add(
+        _ActionGroup(
+          title: 'Offers waiting for your decision',
+          count: openOffers.length,
+          children: [
+            for (final bid in openOffers.take(3))
+              _ActionRow(
+                icon: PhosphorIconsRegular.gavel,
+                title: '${formatINR(bid.amount)} offer waiting',
+                subtitle: _ListingTitle(
+                  listingId: bid.listingId,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall,
+                ),
+                onTap: widget.onOpenSellerTab,
+              ),
+          ],
+        ),
+      );
+    }
+    if (parcelPending.isNotEmpty) {
+      groups.add(
+        _ActionGroup(
+          title: 'Parcel details needed',
+          count: parcelPending.length,
+          children: [
+            for (final doc in parcelPending.take(3))
+              _ActionRow(
+                icon: PhosphorIconsRegular.package,
+                title: _orderTitle(doc.data()),
+                subtitle: Text(
+                  _parcelSubtitle(doc.data(), now),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall,
+                ),
+                onTap: () => _openTracking(context, doc.id),
+              ),
+          ],
+        ),
+      );
+    }
+    if (pickups.isNotEmpty) {
+      groups.add(
+        _ActionGroup(
+          title: pickupsToday.isNotEmpty
+              ? 'Pickup today'
+              : 'Pickup scheduled',
+          count: pickups.length,
+          children: [
+            for (final doc in [...pickupsToday, ...pickupsLater].take(3))
+              _ActionRow(
+                icon: PhosphorIconsRegular.truck,
+                title: _orderTitle(doc.data()),
+                subtitle: Text(
+                  _pickupSubtitle(doc.data(), now),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall,
+                ),
+                onTap: () => _openTracking(context, doc.id),
+              ),
+          ],
+        ),
+      );
+    }
+    if (paymentsPending.isNotEmpty) {
+      groups.add(
+        _ActionGroup(
+          title: 'Payments pending',
+          count: paymentsPending.length,
+          children: [
+            for (final doc in paymentsPending.take(3))
+              _ActionRow(
+                icon: PhosphorIconsRegular.wallet,
+                title: _orderTitle(doc.data()),
+                subtitle: Text(
+                  _paymentSubtitle(doc.data(), now),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall,
+                ),
+                onTap: () {
+                  final bidId = doc.data()['bidId']?.toString();
+                  if (bidId != null && bidId.isNotEmpty) {
+                    Navigator.of(context).pushNamed(
+                      CheckoutScreen.routeName,
+                      arguments: CheckoutArgs(bidId: bidId),
+                    );
+                  } else {
+                    _openTracking(context, doc.id);
+                  }
+                },
+              ),
+          ],
+        ),
+      );
+    }
+    if (deliveriesToConfirm.isNotEmpty) {
+      groups.add(
+        _ActionGroup(
+          title: 'Deliveries to confirm',
+          count: deliveriesToConfirm.length,
+          children: [
+            for (final doc in deliveriesToConfirm.take(3))
+              _ActionRow(
+                icon: PhosphorIconsRegular.checkCircle,
+                title: _orderTitle(doc.data()),
+                subtitle: Text(
+                  _confirmSubtitle(doc.data(), now),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.bodySmall,
+                ),
+                onTap: () => _openTracking(context, doc.id),
+              ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        border: Border.all(color: AppColors.divider),
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Needs your action',
+                  style: textTheme.titleMedium,
+                ),
+              ),
+              if (total > 0)
+                StatusChip(
+                  label: '$total waiting',
+                  background: AppColors.warning.withValues(alpha: 0.12),
+                  foreground: AppColors.warning,
+                ),
+              TextButton(
+                onPressed: () =>
+                    setState(() => _expanded = !_expanded),
+                child: Text(_expanded ? 'Hide' : 'Show'),
+              ),
+            ],
+          ),
+          if (_expanded) ...[
+            const SizedBox(height: 8),
+            if (hasError)
+              _InlineErrorBanner(
+                message:
+                    'Some action items could not load. The list below may be incomplete.',
+                onRetry: widget.onRetry,
+              )
+            else if (loading)
+              const Column(
+                children: [
+                  RowSkeleton(),
+                  SizedBox(height: 8),
+                  RowSkeleton(),
+                ],
+              )
+            else if (total == 0)
+              Text(
+                'Nothing waiting right now. New offers, payments and deliveries will appear here.',
+                style: textTheme.bodyMedium?.copyWith(
+                  color: AppColors.textSecondary,
+                ),
+              )
+            else
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 320),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: groups,
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  String _orderTitle(Map<String, dynamic> data) {
+    final title = data['listingTitle']?.toString() ?? '';
+    return title.isNotEmpty ? title : 'Listing';
+  }
+
+  String _parcelSubtitle(Map<String, dynamic> data, DateTime now) {
+    final deadline = _rawDate(data['parcelDeadline']);
+    if (deadline == null) return 'Add the packed weight and box size.';
+    if (now.isAfter(deadline)) {
+      return 'Deadline passed. Booking proceeds with standard parcel sizes.';
+    }
+    return 'Add parcel details by ${formatDayTime(deadline)} (${_timeLeftText(deadline, now)} left).';
+  }
+
+  String _pickupSubtitle(Map<String, dynamic> data, DateTime now) {
+    final raw = data['pickupScheduledDate']?.toString() ?? '';
+    if (raw.isEmpty) return 'Keep the parcel packed and ready.';
+    final parsed = DateTime.tryParse(raw);
+    if (parsed != null &&
+        parsed.year == now.year &&
+        parsed.month == now.month &&
+        parsed.day == now.day) {
+      return 'Pickup today. Keep the parcel packed and ready.';
+    }
+    return 'Pickup: $raw. Keep the parcel packed and ready.';
+  }
+
+  String _paymentSubtitle(Map<String, dynamic> data, DateTime now) {
+    final amount = (data['amount'] as num?)?.toDouble() ?? 0;
+    final deadline = _rawDate(data['paymentDeadline']);
+    if (deadline == null) {
+      return 'Pay ${formatINR(amount)} within 24 hours of acceptance.';
+    }
+    if (now.isAfter(deadline)) {
+      return 'Payment window ended ${formatDayTime(deadline)}.';
+    }
+    return 'Pay ${formatINR(amount)} by ${formatDayTime(deadline)} (${_timeLeftText(deadline, now)} left).';
+  }
+
+  String _confirmSubtitle(Map<String, dynamic> data, DateTime now) {
+    final courierDeliveredAt = _rawDate(data['courierDeliveredAt']);
+    if (courierDeliveredAt == null) return 'Confirm you received this order.';
+    final autoConfirmAt = courierDeliveredAt.add(const Duration(hours: 48));
+    return 'Confirm receipt, or it confirms automatically ${formatDayTime(autoConfirmAt)}.';
+  }
+}
+
+class _ActionGroup extends StatelessWidget {
+  final String title;
+  final int count;
+  final List<Widget> children;
+
+  const _ActionGroup({
+    required this.title,
+    required this.count,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          count > children.length ? '$title ($count)' : title,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                color: AppColors.primaryDark,
+                fontWeight: FontWeight.w700,
+              ),
+        ),
+        const SizedBox(height: 6),
+        ...children,
+        if (count > children.length)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              'And ${count - children.length} more below.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
+            ),
+          ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+}
+
+class _ActionRow extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final Widget subtitle;
+  final VoidCallback onTap;
+
+  const _ActionRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppColors.tileBackground,
+              border: Border.all(color: AppColors.divider),
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Row(
+              children: [
+                Icon(icon, size: 20, color: AppColors.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                      const SizedBox(height: 2),
+                      subtitle,
+                    ],
+                  ),
+                ),
+                const Icon(
+                  PhosphorIconsRegular.caretRight,
+                  size: 18,
+                  color: AppColors.primary,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

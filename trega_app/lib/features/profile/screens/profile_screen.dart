@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:skeletonizer/skeletonizer.dart';
 import 'package:image_cropper/image_cropper.dart';
@@ -16,25 +15,39 @@ import '../../../core/theme/app_gradients.dart';
 import '../../../core/theme/app_shadows.dart';
 import '../../../core/widgets/glass_sheet.dart';
 import '../../../core/widgets/motion.dart';
+import '../../../core/widgets/no_internet_state.dart';
 import '../../../core/widgets/photo_viewer.dart';
+import '../../../core/widgets/rating_stars.dart';
 import '../../../core/widgets/trega_toast.dart';
+import '../../../core/widgets/trega_network_image.dart';
 import '../../auth/screens/phone_auth_screen.dart';
 import '../../bids/screens/bids_offers_screen.dart';
 import '../../orders/screens/orders_screen.dart';
 import '../../wishlist/screens/wishlist_screen.dart';
+import '../widgets/seller_onboarding_checklist.dart';
 import 'help_screen.dart';
 import 'legal/legal_page_screen.dart';
 import 'kyc_screen.dart';
 import 'my_listings_screen.dart';
+import 'my_ratings_screen.dart';
+import 'saved_searches_screen.dart';
 import 'settings_screen.dart';
 
 /// Account hub: profile, verification status, listings, orders, settings.
 ///
 /// Streams `users/{uid}` and `kycVerifications/{uid}` from Firestore.
-class ProfileScreen extends ConsumerWidget {
+class ProfileScreen extends ConsumerStatefulWidget {
   static const String routeName = '/profile';
 
   const ProfileScreen({super.key});
+
+  @override
+  ConsumerState<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends ConsumerState<ProfileScreen> {
+  /// Bumped on retry so the profile streams resubscribe.
+  int _streamNonce = 0;
 
   Future<void> _logout(BuildContext context, WidgetRef ref) async {
     await ref.read(authServiceProvider).signOut();
@@ -48,7 +61,7 @@ class ProfileScreen extends ConsumerWidget {
 
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final uid = ref.watch(currentUidProvider);
     final service = ref.watch(firestoreServiceProvider);
 
@@ -76,8 +89,16 @@ class ProfileScreen extends ConsumerWidget {
               ),
             )
           : StreamBuilder<AppUser?>(
+              key: ValueKey('user-$_streamNonce'),
               stream: service.watchUser(uid),
               builder: (context, userSnap) {
+                if (userSnap.hasError && userSnap.data == null) {
+                  return errorStateFor(
+                    userSnap.error!,
+                    title: 'Couldn\'t load your profile',
+                    onRetry: () => setState(() => _streamNonce++),
+                  );
+                }
                 final user = userSnap.data;
                 // While the profile loads, shimmer the real header layout
                 // instead of a spinner, data just fades in when ready.
@@ -86,6 +107,7 @@ class ProfileScreen extends ConsumerWidget {
                             ConnectionState.waiting &&
                         user == null;
                 return StreamBuilder<KycVerification>(
+                  key: ValueKey('kyc-$_streamNonce'),
                   stream: service.watchKyc(uid),
                   builder: (context, kycSnap) {
                     final kyc = kycSnap.data;
@@ -158,18 +180,33 @@ class ProfileScreen extends ConsumerWidget {
                                           const SizedBox(height: 4),
                                           Row(
                                             children: [
-                                              const Icon(PhosphorIconsRegular.star,
-                                                  size: 16,
-                                                  color: AppColors.accent,),
-                                              Text(
-                                                ' ${user?.rating ?? '–'} '
-                                                '(${user?.reviewsCount ?? 0} reviews)',
-                                                style: Theme.of(context)
-                                                    .textTheme
-                                                    .bodySmall
-                                                    ?.copyWith(
-                                                        color: AppColors
-                                                            .onEspressoSecondary,),
+                                              RatingStars(
+                                                ratingAvg:
+                                                    user?.ratingAvg ?? 0,
+                                                ratingCount:
+                                                    user?.ratingCount ?? 0,
+                                                size: 14,
+                                                showLabel: false,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Flexible(
+                                                child: Text(
+                                                  (user?.ratingCount ??
+                                                              0) ==
+                                                          0
+                                                      ? 'No ratings yet'
+                                                      : '${user!.ratingAvg.toStringAsFixed(1)} '
+                                                          '(${user.ratingCount} ratings)',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: Theme.of(context)
+                                                      .textTheme
+                                                      .bodySmall
+                                                      ?.copyWith(
+                                                          color: AppColors
+                                                              .onEspressoSecondary,),
+                                                ),
                                               ),
                                             ],
                                           ),
@@ -181,6 +218,16 @@ class ProfileScreen extends ConsumerWidget {
                             ),
                           ),
                         ),
+                        // Account security: read-only facts about
+                        // this account. Phone sign-in is the login;
+                        // KYC status gates selling only.
+                        _AccountSecurityCard(
+                          phone: user?.phone ?? '',
+                          kycVerified: verified,
+                          memberSince: user?.joinedAt,
+                        ),
+                        if (verified)
+                          SellerOnboardingChecklist(uid: uid),
                         if (!verified)
                           _MenuTile(
                             index: 0,
@@ -224,6 +271,47 @@ class ProfileScreen extends ConsumerWidget {
                               .pushNamed(WishlistScreen.routeName),
                         ),
                         _MenuTile(
+                            index: 12,
+                          icon: PhosphorIconsRegular.bell,
+                          title: 'Saved searches',
+                          subtitle: 'Alerts for new matching listings',
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  const SavedSearchesScreen(),
+                            ),
+                          ),
+                        ),
+                        // Ratings received: preview of the latest
+                        // three, full list on My ratings.
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                          child: Row(
+                            children: [
+                              Text(
+                                'My ratings',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium,
+                              ),
+                              const Spacer(),
+                              TextButton(
+                                onPressed: () =>
+                                    Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => const MyRatingsScreen(),
+                                  ),
+                                ),
+                                child: const Text('See all'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: ReceivedRatingsList(uid: uid, limit: 3),
+                        ),
+                        _MenuTile(
                             index: 5,
                           icon: PhosphorIconsRegular.gear,
                           title: 'Settings',
@@ -237,6 +325,18 @@ class ProfileScreen extends ConsumerWidget {
                           title: 'Help & Support',
                           onTap: () => Navigator.of(context)
                               .pushNamed(HelpScreen.routeName),
+                        ),
+                        _MenuTile(
+                            index: 13,
+                          icon: PhosphorIconsRegular.shieldCheck,
+                          title: 'How Trega keeps you safe',
+                          subtitle: 'KYC, protected payment, disputes',
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  const HelpScreen(focusSafety: true),
+                            ),
+                          ),
                         ),
                         const Padding(
                           padding:
@@ -325,6 +425,105 @@ class ProfileScreen extends ConsumerWidget {
                 );
               },
             ),
+    );
+  }
+}
+
+/// Read-only account security facts: the sign-in phone, the KYC
+/// state, and how long the account has existed. Nothing here is
+/// editable; changing the phone means signing in again, and KYC
+/// changes only through the verification flow.
+class _AccountSecurityCard extends StatelessWidget {
+  final String phone;
+  final bool kycVerified;
+  final DateTime? memberSince;
+
+  const _AccountSecurityCard({
+    required this.phone,
+    required this.kycVerified,
+    required this.memberSince,
+  });
+
+  String _monthYear(DateTime d) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${months[d.month - 1]} ${d.year}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    Widget row(IconData icon, String label, String value) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Icon(icon, size: 18, color: AppColors.primary),
+            const SizedBox(width: 10),
+            Text(label, style: textTheme.bodyMedium),
+            const Spacer(),
+            Flexible(
+              child: Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        // NOTE: not const, Border.all has no const constructor.
+        borderRadius: BorderRadius.circular(24),
+        color: AppColors.surface,
+        border: Border.all(color: AppColors.divider),
+        boxShadow: AppShadows.soft,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Account security',
+            style: textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          row(
+            PhosphorIconsRegular.deviceMobile,
+            'Sign-in phone',
+            phone.isEmpty ? 'Not on file' : phone,
+          ),
+          row(
+            PhosphorIconsRegular.sealCheck,
+            'Seller KYC',
+            kycVerified ? 'Verified' : 'Not verified',
+          ),
+          if (memberSince != null)
+            row(
+              PhosphorIconsRegular.user,
+              'Member since',
+              _monthYear(memberSince!),
+            ),
+          Text(
+            'Sign-in uses a one-time code sent to this phone. '
+            'Never share that code with anyone.',
+            style: textTheme.bodySmall,
+          ),
+          const SizedBox(height: 6),
+        ],
+      ),
     );
   }
 }
@@ -502,7 +701,7 @@ class _AvatarEditorState extends ConsumerState<_AvatarEditor> {
             height: 64,
           child: ClipOval(
             child: hasAvatar
-                ? CachedNetworkImage(
+                ? TregaNetworkImage(
                     imageUrl: widget.avatarUrl!,
                     width: 64,
                     height: 64,

@@ -1,8 +1,26 @@
 import * as admin from "firebase-admin";
 import { HttpsError } from "firebase-functions/v2/https";
-import { assertAmount, assertDocId, assertText } from "./validate";
+import {
+  assertAmount,
+  assertDocId,
+  assertOptionalText,
+  assertText,
+} from "./validate";
 import { minListPrice, readFeeConfig } from "./payments";
 import { queueNotification, NotificationType } from "./notify";
+import {
+  assertCallerNotBanned,
+  BANNED_MESSAGE,
+  listingMediaReady,
+  PRICE_SANITY_FRACTION,
+  PRICE_SANITY_MIN_SAMPLES,
+  recheckSerial,
+  recomputeCategoryStats,
+  runListingChecks,
+} from "./safety";
+import { matchSavedSearchesForListing } from "./alerts";
+import { countCompletedOrderTx } from "./ratings";
+import { appendStatusHistory } from "./orderHistory";
 
 export type ListingStatus = "draft" | "pending" | "live" | "sold" | "archived" | "rejected";
 export type BidStatus = "open" | "accepted" | "rejected" | "expired" | "countered";
@@ -94,47 +112,184 @@ function queueOrderCancel(
     cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
     cancelReason,
   });
+  appendStatusHistory(batch, orderRef, {
+    status: "cancelled",
+    at: admin.firestore.Timestamp.now(),
+    by: cancelReason === "seller_cancelled" ? "seller" : "system",
+    note:
+      cancelReason === "seller_cancelled"
+        ? "Seller cancelled the accepted offer"
+        : "Payment window expired",
+  });
 }
 
-/** Runs on every new listing: flips it live immediately (reactive
- * moderation, the team reviews new listings and flags suspicious ones
- * after the fact) and notifies the admin inbox. */
+/**
+ * Runs on every new listing. The publish sequence writes the draft
+ * first (Storage rules need the listing to exist before media can
+ * upload), then attaches media and the private details doc in
+ * parallel, so this handler only does the fast rejects that need no
+ * media: the price floor and a banned seller. The full safety checks
+ * (video, duplicate photo and serial, new-seller limits, price
+ * sanity) run from onListingUpdate once the media lands; see
+ * safety.ts. A create payload that already carries the media runs
+ * the checks immediately.
+ */
 export async function onListingCreateHandler(
   listingId: string,
   data: admin.firestore.DocumentData | undefined
 ): Promise<void> {
   if (!data) return;
   const db = admin.firestore();
-  const batch = db.batch();
-
   const listingRef = db.collection("listings").doc(listingId);
+  const sellerId = data.sellerId as string | undefined;
+  const title = (data.title as string | undefined) ?? "Your listing";
+
+  const rejectNow = async (reason: string): Promise<void> => {
+    const batch = db.batch();
+    batch.update(listingRef, {
+      status: "rejected" satisfies ListingStatus,
+      rejectionReason: reason,
+      checksDoneAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    if (sellerId) {
+      queueNotification(batch, sellerId, {
+        type: NotificationType.listingFlagged,
+        data: { listingId },
+        title: "Your listing could not be published",
+        body: `"${title}" was not published: ${reason}`,
+      });
+    }
+    await batch.commit();
+  };
+
   // Price floor: with the flat delivery fee split 50-50, a listing below
   // the seller's delivery share can never be checked out (the seller would
   // lose money). Reject it at creation instead of letting it go live,
   // the app blocks this in the sell flow, this covers direct writes.
   const minPrice = minListPrice(await readFeeConfig(db));
   if (typeof data.price === "number" && data.price < minPrice) {
-    batch.update(listingRef, {
-      status: "rejected" satisfies ListingStatus,
-      rejectionReason: `Below the minimum listing price of ₹${minPrice}.`,
-    });
-  } else {
-    if ((data.status as ListingStatus | undefined) === "draft") {
-      batch.update(listingRef, {
-        status: "live" satisfies ListingStatus,
-        liveAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    }
-    batch.set(db.collection("adminNotifications").doc(), {
-      type: "listing_review",
-      listingId,
-      title: data.title ?? "New listing",
-      message: `New listing "${data.title ?? listingId}" is live. Review and flag if suspicious.`,
-      read: false,
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
+    await rejectNow(`Below the minimum listing price of ₹${minPrice}.`);
+    return;
   }
-  await batch.commit();
+
+  // Banned sellers never publish. The checks re-verify this, the fast
+  // path just avoids waiting for media that will never go live.
+  if (sellerId) {
+    const userSnap = await db.collection("users").doc(sellerId).get();
+    if (userSnap.data()?.banned === true) {
+      await rejectNow("This account is banned from selling on Trega.");
+      return;
+    }
+  }
+
+  if (listingMediaReady(data)) {
+    await runListingChecks(listingId);
+  }
+  // Otherwise the listing stays draft until the media update lands;
+  // onListingUpdate runs the checks then.
+}
+
+/**
+ * Runs on every listing update. Three jobs:
+ * - a draft whose media just landed gets its one-time safety checks;
+ * - a listing that just became live (checks passed, or an admin
+ *   approved it) refreshes its category stats and notifies matching
+ *   saved searches;
+ * - a listing that left live, or changed price or category while
+ *   live, refreshes the affected category stats.
+ */
+export async function onListingUpdateHandler(
+  listingId: string,
+  before: admin.firestore.DocumentData | undefined,
+  after: admin.firestore.DocumentData | undefined
+): Promise<void> {
+  if (!after) return;
+  const categoryId =
+    typeof after.categoryId === "string" ? after.categoryId : undefined;
+  const beforeCategoryId =
+    typeof before?.categoryId === "string" ? before.categoryId : undefined;
+  const becameLive = before?.status !== "live" && after.status === "live";
+  const leftLive = before?.status === "live" && after.status !== "live";
+  const priceChangedLive =
+    before?.status === "live" &&
+    after.status === "live" &&
+    before?.price !== after.price;
+  const categoryChanged = beforeCategoryId !== categoryId;
+
+  if (becameLive) {
+    await recomputeCategoryStats(categoryId);
+    await matchSavedSearchesForListing(listingId, after);
+  } else if (leftLive || priceChangedLive) {
+    await recomputeCategoryStats(categoryId);
+  }
+  if (categoryChanged && (before?.status === "live" || after.status === "live")) {
+    await recomputeCategoryStats(beforeCategoryId);
+    await recomputeCategoryStats(categoryId);
+  }
+
+  if (
+    after.status === "draft" &&
+    !after.checksDoneAt &&
+    listingMediaReady(after)
+  ) {
+    await runListingChecks(listingId);
+  }
+}
+
+/**
+ * Runs when a listing's private details doc is written. The private
+ * doc (pickup address, serial) lands in parallel with the media
+ * update during publish, so whichever arrives second must trigger
+ * the checks: subcollection writes never fire the parent listing
+ * trigger. After the checks, a late serial write gets a serial-only
+ * recheck.
+ */
+export async function onListingPrivateDetailsHandler(
+  listingId: string
+): Promise<void> {
+  const db = admin.firestore();
+  const snap = await db.collection("listings").doc(listingId).get();
+  if (!snap.exists) return;
+  const data = snap.data()!;
+  if (data.status === "draft" && !data.checksDoneAt) {
+    if (listingMediaReady(data)) await runListingChecks(listingId);
+    return;
+  }
+  await recheckSerial(listingId);
+}
+
+/**
+ * Hourly: drafts older than 30 minutes that have photos but never got
+ * their checks (published from an older app build that writes photos
+ * only, or a publish interrupted after the media step) are checked
+ * with force, so they land in pending with the right flags instead of
+ * hanging in draft forever. Drafts with no photos are abandoned
+ * publishes and stay untouched.
+ */
+export async function sweepStaleDraftsHandler(): Promise<{
+  checked: number;
+}> {
+  const db = admin.firestore();
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  const snap = await db
+    .collection("listings")
+    .where("status", "==", "draft")
+    .limit(100)
+    .get();
+  let checked = 0;
+  for (const doc of snap.docs) {
+    if (checked >= 20) break;
+    const d = doc.data();
+    if (d.checksDoneAt) continue;
+    const createdMs =
+      (d.createdAt as admin.firestore.Timestamp | undefined)?.toMillis?.() ?? 0;
+    if (createdMs === 0 || createdMs > cutoff) continue;
+    const photos = Array.isArray(d.photos) ? d.photos : [];
+    if (photos.length === 0) continue;
+    await runListingChecks(doc.id, { force: true });
+    checked++;
+  }
+  return { checked };
 }
 
 /**
@@ -220,6 +375,16 @@ async function deleteListingRecords(
 
   // Doc + `private` subcollection in one recursive delete.
   await db.recursiveDelete(db.collection("listings").doc(listingId));
+
+  // Free the serial index claim so the serial can be listed again.
+  // (The publish checks also treat a deleted holder as free, this
+  // just keeps the index tidy.)
+  const serialSnap = await db
+    .collection("serialIndex")
+    .where("listingId", "==", listingId)
+    .limit(5)
+    .get();
+  for (const doc of serialSnap.docs) await doc.ref.delete();
 
   // Media last, best-effort: if this fails the listing is still gone from
   // the app, and orphaned files under the prefix are inert. Never fail
@@ -660,6 +825,7 @@ export async function placeBidHandler(
   if (listing.sellerId === uid) {
     throw new HttpsError("failed-precondition", "You cannot bid on your own listing.");
   }
+  await assertCallerNotBanned(db, uid);
 
   // No Aadhaar gate for buyers (policy change, 2026-11-04): KYC is
   // sellers-only. Buyers are phone-OTP verified at login, and no money
@@ -741,6 +907,11 @@ export async function acceptBidHandler(
       throw new HttpsError("failed-precondition", "Listing is not available.");
     }
 
+    const sellerSnap = await tx.get(db.collection("users").doc(uid));
+    if (sellerSnap.data()?.banned === true) {
+      throw new HttpsError("permission-denied", BANNED_MESSAGE);
+    }
+
     // Firestore transactions require ALL reads before ALL writes, the
     // other-bids query must run before the updates below, or the
     // transaction throws (surfaced to the app as INTERNAL).
@@ -776,6 +947,14 @@ export async function acceptBidHandler(
       paymentDeadline: admin.firestore.Timestamp.fromMillis(
         Date.now() + 24 * 60 * 60 * 1000
       ),
+      statusHistory: [
+        {
+          status: "placed",
+          at: admin.firestore.Timestamp.now(),
+          by: "seller",
+          note: "Offer accepted",
+        },
+      ],
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
@@ -1005,4 +1184,358 @@ export async function recordListingViewHandler(
     });
     return { counted: true, viewCount: current + 1 };
   });
+}
+
+/**
+ * Seller changes the price of a live or in-review listing. Direct
+ * client price writes are blocked by firestore.rules, so this
+ * callable is the only price path after publish: it records the
+ * previous price, re-runs the price sanity check (a suspiciously low
+ * price sends a live listing back to pending), refreshes the category
+ * stats, and notifies everyone who favourited the listing when the
+ * price drops.
+ */
+export async function editListingPriceHandler(
+  uid: string,
+  input: { listingId?: string; price?: number }
+): Promise<{ price: number; previousPrice: number; status: ListingStatus }> {
+  const { listingId } = input;
+  assertDocId(listingId, "listingId");
+  const price = assertAmount(input.price, "price");
+
+  const db = admin.firestore();
+  const ref = db.collection("listings").doc(listingId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError("not-found", "Listing not found.");
+  const data = snap.data()!;
+  if (data.sellerId !== uid) {
+    throw new HttpsError(
+      "permission-denied",
+      "You can only change the price of your own listings."
+    );
+  }
+  const currentStatus = data.status as ListingStatus;
+  if (currentStatus !== "live" && currentStatus !== "pending") {
+    throw new HttpsError(
+      "failed-precondition",
+      "Only live or in-review listings can change price."
+    );
+  }
+  const minPrice = minListPrice(await readFeeConfig(db));
+  if (price < minPrice) {
+    throw new HttpsError(
+      "invalid-argument",
+      `Minimum listing price is ${formatINR(minPrice)}.`
+    );
+  }
+  const oldPrice = typeof data.price === "number" ? data.price : 0;
+  const categoryId =
+    typeof data.categoryId === "string" ? data.categoryId : undefined;
+
+  // Price sanity re-run, same thresholds as the publish checks.
+  let triggered = false;
+  let median = 0;
+  let sampleSize = 0;
+  if (categoryId) {
+    const statsSnap = await db
+      .collection("categoryStats")
+      .doc(categoryId)
+      .get();
+    const stats = statsSnap.data();
+    sampleSize = typeof stats?.sampleSize === "number" ? stats.sampleSize : 0;
+    median = typeof stats?.medianPrice === "number" ? stats.medianPrice : 0;
+    triggered =
+      sampleSize >= PRICE_SANITY_MIN_SAMPLES &&
+      median > 0 &&
+      price < PRICE_SANITY_FRACTION * median;
+  }
+
+  const flags = (Array.isArray(data.reviewFlags)
+    ? (data.reviewFlags as string[])
+    : []
+  ).filter((f) => f !== "price_below_market");
+  const details = {
+    ...((data.reviewFlagDetails as Record<string, unknown> | undefined) ?? {}),
+  };
+  delete details.price_below_market;
+  if (triggered) {
+    flags.push("price_below_market");
+    details.price_below_market = { median, sampleSize, price };
+  }
+  const finalStatus: ListingStatus = triggered ? "pending" : currentStatus;
+
+  const batch = db.batch();
+  batch.update(ref, {
+    price,
+    previousPrice: oldPrice,
+    priceUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    reviewFlags: flags,
+    reviewFlagDetails: details,
+    ...(finalStatus !== currentStatus ? { status: finalStatus } : {}),
+  });
+  if (triggered && currentStatus === "live") {
+    batch.set(db.collection("adminNotifications").doc(), {
+      type: "listing_review",
+      listingId,
+      title: (data.title as string | undefined) ?? "Listing",
+      message: `Listing "${(data.title as string | undefined) ?? listingId}" moved to review after a price edit: price_below_market.`,
+      read: false,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  }
+  await batch.commit();
+  await recomputeCategoryStats(categoryId);
+
+  // Price drop: tell everyone who favourited the listing. Only while
+  // the listing stays live; a listing routed to review is not
+  // buyable, so its followers hear about the drop when it returns.
+  if (price < oldPrice && finalStatus === "live") {
+    const likedBy = (Array.isArray(data.likedBy) ? data.likedBy : [])
+      .filter((x): x is string => typeof x === "string" && x !== uid)
+      .slice(0, 200);
+    const title = (data.title as string | undefined) ?? "A listing";
+    for (let i = 0; i < likedBy.length; i += 400) {
+      const notifyBatch = db.batch();
+      for (const likerId of likedBy.slice(i, i + 400)) {
+        queueNotification(notifyBatch, likerId, {
+          type: NotificationType.priceDrop,
+          data: { listingId },
+          title: "Price dropped",
+          body: `"${title}" dropped from ${formatINR(oldPrice)} to ${formatINR(price)}.`,
+        });
+      }
+      await notifyBatch.commit();
+    }
+  }
+
+  return { price, previousPrice: oldPrice, status: finalStatus };
+}
+
+/**
+ * Seller edits the pickup point of their listing: the private pickup
+ * address and coordinates, plus the public city and the rounded
+ * approximate coordinates buyers see for distance buckets. The
+ * pickup point version bumps on every edit. Orders are untouched:
+ * Shiprocket reads the listing private details when a shipment is
+ * created (with a versioned pickup nickname per address), so an edit
+ * before shipment creation applies to that shipment, and an edit
+ * after booking changes nothing for the booked shipment.
+ */
+export async function updateListingPickupHandler(
+  uid: string,
+  input: {
+    listingId?: string;
+    pickupAddress?: {
+      line1?: string;
+      line2?: string;
+      city?: string;
+      state?: string;
+      pincode?: string;
+    };
+    pickupLat?: number | null;
+    pickupLng?: number | null;
+    pickupAccuracyM?: number | null;
+    locationSource?: string;
+  }
+): Promise<{ pickupPointVersion: number }> {
+  const { listingId } = input;
+  assertDocId(listingId, "listingId");
+  const addr = input.pickupAddress ?? {};
+  const line1 = assertText(addr.line1, "pickup address line 1", 6, 200);
+  const line2 = assertOptionalText(addr.line2, "pickup address line 2", 200) ?? "";
+  const city = assertText(addr.city, "city", 1, 60);
+  const state = assertText(addr.state, "state", 1, 60);
+  const pincode = assertText(addr.pincode, "PIN code", 6, 6);
+  if (!/^[1-9]\d{5}$/.test(pincode)) {
+    throw new HttpsError("invalid-argument", "Enter a valid 6-digit PIN code.");
+  }
+
+  const hasLat = input.pickupLat !== undefined && input.pickupLat !== null;
+  const hasLng = input.pickupLng !== undefined && input.pickupLng !== null;
+  if (hasLat !== hasLng) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Pickup coordinates need both latitude and longitude."
+    );
+  }
+  let pickupLat: number | null = null;
+  let pickupLng: number | null = null;
+  if (hasLat && hasLng) {
+    if (
+      typeof input.pickupLat !== "number" ||
+      !Number.isFinite(input.pickupLat) ||
+      input.pickupLat < -90 ||
+      input.pickupLat > 90 ||
+      typeof input.pickupLng !== "number" ||
+      !Number.isFinite(input.pickupLng) ||
+      input.pickupLng < -180 ||
+      input.pickupLng > 180
+    ) {
+      throw new HttpsError("invalid-argument", "Invalid pickup coordinates.");
+    }
+    pickupLat = input.pickupLat;
+    pickupLng = input.pickupLng;
+  }
+  let pickupAccuracyM: number | null = null;
+  if (input.pickupAccuracyM !== undefined && input.pickupAccuracyM !== null) {
+    if (
+      typeof input.pickupAccuracyM !== "number" ||
+      !Number.isFinite(input.pickupAccuracyM) ||
+      input.pickupAccuracyM < 0 ||
+      input.pickupAccuracyM > 10000
+    ) {
+      throw new HttpsError("invalid-argument", "Invalid pickup accuracy.");
+    }
+    pickupAccuracyM = input.pickupAccuracyM;
+  }
+  if (
+    input.locationSource !== undefined &&
+    input.locationSource !== "gps" &&
+    input.locationSource !== "manual"
+  ) {
+    throw new HttpsError(
+      "invalid-argument",
+      "locationSource must be gps or manual."
+    );
+  }
+  const locationSource = input.locationSource === "gps" ? "gps" : "manual";
+  const locationVerified = locationSource === "gps" && pickupLat !== null;
+  const round2 = (v: number): number => Math.round(v * 100) / 100;
+
+  const db = admin.firestore();
+  const listingRef = db.collection("listings").doc(listingId);
+  const privateRef = listingRef.collection("private").doc("details");
+  let nextVersion = 1;
+
+  await db.runTransaction(async (tx) => {
+    // All reads before all writes.
+    const listingSnap = await tx.get(listingRef);
+    const privateSnap = await tx.get(privateRef);
+    if (!listingSnap.exists) {
+      throw new HttpsError("not-found", "Listing not found.");
+    }
+    if (listingSnap.data()?.sellerId !== uid) {
+      throw new HttpsError(
+        "permission-denied",
+        "You can only edit the pickup point of your own listings."
+      );
+    }
+    const existingVersion = privateSnap.data()?.pickupPointVersion;
+    nextVersion =
+      (typeof existingVersion === "number" ? existingVersion : 1) +
+      (privateSnap.exists ? 1 : 0);
+
+    const deleteField = admin.firestore.FieldValue.delete();
+    tx.set(
+      privateRef,
+      {
+        pickupAddress: { line1, line2, city, state, pincode },
+        pickupLat: pickupLat ?? deleteField,
+        pickupLng: pickupLng ?? deleteField,
+        pickupAccuracyM: pickupAccuracyM ?? deleteField,
+        pickupCapturedAt:
+          pickupLat !== null
+            ? admin.firestore.FieldValue.serverTimestamp()
+            : deleteField,
+        locationSource,
+        pickupPointVersion: nextVersion,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    tx.update(listingRef, {
+      city,
+      pickupLatApprox: pickupLat !== null ? round2(pickupLat) : deleteField,
+      pickupLngApprox: pickupLng !== null ? round2(pickupLng) : deleteField,
+      locationVerified,
+    });
+  });
+
+  return { pickupPointVersion: nextVersion };
+}
+
+/**
+ * Buyer confirms they received the order. This is what starts the
+ * 72-hour support window in the new delivery flow: the courier mark
+ * sets courierDeliveredAt, the buyer confirm sets deliveredAt. If
+ * the buyer never confirms, the hourly sweep sets deliveredAt to
+ * courierDeliveredAt + 48h with deliveryProof courier_timeout (see
+ * the delivery rule in FIRESTORE_MODEL.md). Legacy orders whose
+ * deliveredAt was stamped at courier delivery keep that timestamp;
+ * confirming them only records buyerConfirmedAt.
+ */
+export async function confirmDeliveryHandler(
+  uid: string,
+  input: { orderId?: string }
+): Promise<{ confirmed: true; alreadyConfirmed: boolean }> {
+  const { orderId } = input;
+  assertDocId(orderId, "orderId");
+
+  const db = admin.firestore();
+  const orderRef = db.collection("orders").doc(orderId);
+  let alreadyConfirmed = false;
+
+  await db.runTransaction(async (tx) => {
+    // All reads before all writes.
+    const orderSnap = await tx.get(orderRef);
+    const order = orderSnap.data();
+    if (!orderSnap.exists || !order) {
+      throw new HttpsError("not-found", "Order not found.");
+    }
+    if (order.buyerId !== uid) {
+      throw new HttpsError("permission-denied", "This order is not yours.");
+    }
+    if (order.buyerConfirmedAt) {
+      alreadyConfirmed = true;
+      return;
+    }
+    const courierDelivered = Boolean(order.courierDeliveredAt);
+    if (
+      order.status !== "delivered" &&
+      !(order.status === "out_for_delivery" && courierDelivered)
+    ) {
+      throw new HttpsError(
+        "failed-precondition",
+        "This order is not marked delivered yet."
+      );
+    }
+    const sellerRef = db.collection("users").doc(order.sellerId as string);
+    const buyerRef = db.collection("users").doc(order.buyerId as string);
+    const sellerSnap = await tx.get(sellerRef);
+    const buyerSnap = await tx.get(buyerRef);
+
+    const firstDeliveredAt = !order.deliveredAt;
+    const update: admin.firestore.UpdateData<admin.firestore.DocumentData> = {
+      status: "delivered",
+      buyerConfirmedAt: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (firstDeliveredAt) {
+      update.deliveredAt = admin.firestore.FieldValue.serverTimestamp();
+      update.deliveryProof = "buyer_confirmed";
+      if (!order.settlementStatus) update.settlementStatus = "pending";
+      if (order.aggregatesCounted !== true) update.aggregatesCounted = true;
+    }
+    tx.update(orderRef, update);
+    appendStatusHistory(tx, orderRef, {
+      status: "delivered",
+      at: admin.firestore.Timestamp.now(),
+      by: "buyer",
+      note: "Buyer confirmed delivery",
+    });
+    if (firstDeliveredAt) {
+      countCompletedOrderTx(tx, order, sellerSnap.exists, buyerSnap.exists);
+    }
+
+    const title = (order.listingTitle as string | undefined) || "the item";
+    tx.set(sellerRef.collection("notifications").doc(), {
+      type: NotificationType.deliveryConfirmed,
+      data: { orderId },
+      title: "Delivery confirmed",
+      body: `The buyer confirmed delivery of "${title}". Your payout follows the usual support window.`,
+      read: false,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  });
+
+  return { confirmed: true as const, alreadyConfirmed };
 }

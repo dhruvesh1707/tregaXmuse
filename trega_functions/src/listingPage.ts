@@ -65,6 +65,8 @@ export interface ListingView {
   conditionLabel: string;
   city: string;
   photos: string[];
+  videoUrl: string;
+  videoPosterUrl: string;
   categoryId: string | null;
   status: string;
   lastmodMs: number | null;
@@ -163,6 +165,12 @@ export function normalizeListing(
     conditionLabel: conditionLabel(data.condition, product),
     city: asString(data.city) || asString(product.city),
     photos: photoList(data.photos ?? product.photos),
+    videoUrl: asString(data.videoUrl).startsWith("http")
+      ? asString(data.videoUrl)
+      : "",
+    videoPosterUrl: asString(data.videoPosterUrl).startsWith("http")
+      ? asString(data.videoPosterUrl)
+      : "",
     categoryId:
       asString(data.categoryId) || asString(product.categoryId) ||
       asString(data.category) || null,
@@ -199,6 +207,7 @@ const PAGE_CSS = `
   main { width: 100%; max-width: 880px; margin: 0 auto; padding: 12px 20px 48px; display: flex; flex-direction: column; gap: 18px; }
   .card { background: #fff; border-radius: 20px; overflow: hidden; box-shadow: 0 8px 30px rgba(0,0,0,.08); }
   .photo { width: 100%; aspect-ratio: 4/3; background: #e7e2d9; object-fit: cover; display: block; }
+  video.photo { object-fit: contain; background: #1c1917; }
   .thumbs { display: flex; gap: 8px; padding: 10px; overflow-x: auto; }
   .thumbs img { width: 84px; height: 64px; object-fit: cover; border-radius: 10px; }
   .body { padding: 20px; display: flex; flex-direction: column; gap: 9px; }
@@ -267,8 +276,16 @@ export function renderListingPage(
   };
 
   const metaBits = [vm.conditionLabel, vm.city].filter(Boolean).map(esc).join(" · ");
-  const thumbs = vm.photos.length > 1
-    ? `<div class="thumbs">${vm.photos.slice(1).map((p) =>
+  // The listing video leads when present (poster first, tap to play,
+  // no autoplay); the photos follow as thumbnails.
+  const hero = vm.videoUrl
+    ? `<video class="photo" controls playsinline preload="metadata"${vm.videoPosterUrl || firstPhoto ? ` poster="${esc(vm.videoPosterUrl || firstPhoto)}"` : ""}><source src="${esc(vm.videoUrl)}" type="video/mp4"></video>`
+    : firstPhoto
+      ? `<img class="photo" src="${esc(firstPhoto)}" alt="${esc(vm.title)}">`
+      : "";
+  const thumbPhotos = vm.videoUrl ? vm.photos : vm.photos.slice(1);
+  const thumbs = thumbPhotos.length > 0 && (vm.videoUrl ? true : vm.photos.length > 1)
+    ? `<div class="thumbs">${thumbPhotos.map((p) =>
         `<img src="${esc(p)}" alt="${esc(vm.title)}" loading="lazy">`).join("")}</div>`
     : "";
   const simCards = similar.map((s) => `
@@ -300,7 +317,7 @@ ${firstPhoto ? `<meta property="og:image" content="${esc(firstPhoto)}">` : ""}
 <header><a class="logo" href="${PUBLIC_BASE_URL}/">trega<span class="dot">.</span></a></header>
 <main>
   <div class="card">
-    ${firstPhoto ? `<img class="photo" src="${esc(firstPhoto)}" alt="${esc(vm.title)}">` : ""}
+    ${hero}
     ${thumbs}
     <div class="body">
       ${sold ? `<span class="sold">SOLD</span>` : ""}

@@ -61,6 +61,14 @@ class Product {
   final Condition condition;
   final List<String> imageUrls;
   final String? videoUrl;
+
+  /// Poster frame for [videoUrl], shown before playback starts.
+  /// Null on listings published before product video existed, and
+  /// when poster generation failed on the seller's phone.
+  final String? videoPosterUrl;
+
+  /// Length of [videoUrl] in seconds. Null when there is no video.
+  final int? videoDurationSec;
   final Map<String, String> specs;
 
   const Product({
@@ -71,6 +79,8 @@ class Product {
     required this.condition,
     required this.imageUrls,
     this.videoUrl,
+    this.videoPosterUrl,
+    this.videoDurationSec,
     this.specs = const {},
   });
 
@@ -85,6 +95,8 @@ class Product {
           .map((e) => e as String)
           .toList(),
       videoUrl: json['video_url'] as String?,
+      videoPosterUrl: json['video_poster_url'] as String?,
+      videoDurationSec: (json['video_duration_sec'] as num?)?.toInt(),
       specs: (json['specs'] as Map<String, dynamic>? ?? const {})
           .map((k, v) => MapEntry(k, v.toString())),
     );
@@ -99,6 +111,8 @@ class Product {
       'condition': condition.name,
       'image_urls': imageUrls,
       'video_url': videoUrl,
+      'video_poster_url': videoPosterUrl,
+      'video_duration_sec': videoDurationSec,
       'specs': specs,
     };
   }

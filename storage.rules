@@ -10,21 +10,37 @@ service firebase.storage {
       return request.resource.contentType.matches('image/.*');
     }
 
+    function isVideo() {
+      return request.resource.contentType == 'video/mp4'
+        || request.resource.contentType == 'video/quicktime';
+    }
+
     function under10MB() {
       return request.resource.size < 10 * 1024 * 1024;
     }
 
+    function under60MB() {
+      return request.resource.size < 60 * 1024 * 1024;
+    }
+
+    function isListingSeller(listingId) {
+      return firestore.get(
+        /databases/(default)/documents/listings/$(listingId)
+      ).data.sellerId == request.auth.uid;
+    }
+
     // ── listingMedia/{listingId}/… ───────────────────────────────
-    // Photos are publicly readable (they back live listings). Only the
-    // listing's seller may upload, and only images under 10 MB.
+    // Listing media is publicly readable (it backs live listings).
+    // Only the listing's seller may upload: images (photos and the
+    // video poster) under 10 MB, and the listing video (MP4 or
+    // QuickTime) under 60 MB. The validateUpload trigger checks the
+    // magic bytes behind these content types.
     match /listingMedia/{listingId}/{fileName} {
       allow read: if true;
-      allow write: if signedIn()
-        && isImage()
-        && under10MB()
-        && firestore.get(
-             /databases/(default)/documents/listings/$(listingId)
-           ).data.sellerId == request.auth.uid;
+      allow create, update: if signedIn()
+        && isListingSeller(listingId)
+        && ((isImage() && under10MB()) || (isVideo() && under60MB()));
+      allow delete: if signedIn() && isListingSeller(listingId);
     }
 
     // ── avatars/{uid}.jpg ─────────────────────────────────────────

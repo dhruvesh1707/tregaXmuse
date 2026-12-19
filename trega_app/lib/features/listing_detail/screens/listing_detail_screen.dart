@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:cloud_firestore/cloud_firestore.dart' hide Order;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -13,6 +12,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:smooth_page_indicator/smooth_page_indicator.dart';
 
 import '../../../core/widgets/app_tour.dart';
+import '../../../core/widgets/trega_network_image.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_app_bar.dart';
 import '../../../core/delivery/express_delivery.dart';
@@ -29,11 +29,18 @@ import '../../../core/utils/format.dart';
 import '../../../core/widgets/condition_badge.dart';
 import '../../../core/widgets/blocking_progress.dart';
 import '../../../core/widgets/no_internet_state.dart';
+import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/express_widgets.dart';
 import '../../../core/widgets/motion.dart';
+import '../../../core/widgets/offline_saved_banner.dart';
+import '../../../core/widgets/price_drop_pill.dart';
+import '../../../core/widgets/rating_stars.dart';
 import '../../../core/widgets/trega_button.dart';
 import '../../../core/widgets/trega_toast.dart';
 import '../widgets/gallery_viewer.dart';
+import '../widgets/listing_distance.dart';
+import '../widgets/listing_video_card.dart';
+import '../../profile/screens/help_screen.dart';
 import '../../bids/screens/bids_offers_screen.dart';
 import '../../checkout/screens/checkout_screen.dart';
 import '../../orders/screens/order_tracking_screen.dart';
@@ -52,8 +59,10 @@ import '../../home/providers/listing_providers.dart';
 ///
 /// Streams the listing document from Firestore.
 ///
-/// TODO(detail): implement video playback with video_player when
-/// product.videoUrl is present.
+/// The listing video plays in a poster-first card in the sheet and
+/// as the first gallery slide (see ListingVideoCard). Opening the
+/// page records the listing in the on-device recently viewed list.
+///
 /// Route arguments for [ListingDetailScreen].
 ///
 /// Screens that already hold the full [Listing] (feed, search, wishlist)
@@ -104,6 +113,9 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _startViewDwellTimer(id);
       });
+      // On-device viewing history for the Home rail. Fire and
+      // forget: a failed prefs write must never block the page.
+      unawaited(RecentlyViewedStore.record(id));
     }
   }
 
@@ -258,7 +270,13 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
     if (listingId == null) {
       return TregaScaffold(
         appBar: TregaAppBar(),
-        body: const Center(child: Text('Listing not found.')),
+        body: EmptyState(
+          icon: PhosphorIconsRegular.package,
+          title: 'Listing not found',
+          subtitle: 'This link does not point to a listing anymore.',
+          actionLabel: 'Go back',
+          onAction: () => Navigator.of(context).maybePop(),
+        ),
       );
     }
     final listingAsync = ref.watch(listingDetailProvider(listingId));
@@ -268,17 +286,24 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
           ? (initial == null
               ? TregaScaffold(
                   appBar: TregaAppBar(),
-                  body: const Center(child: Text('Listing not found.')),
+                  body: EmptyState(
+                    icon: PhosphorIconsRegular.package,
+                    title: 'Listing not found',
+                    subtitle:
+                        'It may have been removed by the seller or the Trega team.',
+                    actionLabel: 'Go back',
+                    onAction: () => Navigator.of(context).maybePop(),
+                  ),
                 )
               : _buildContent(context, initial))
           : _buildContent(context, listing),
       // Paint the known listing instantly; the stream fills in behind it.
+      // With nothing known yet (deep link, cold open), show the page
+      // skeleton in the espresso and cream layout, never a bare
+      // spinner on a blank screen.
       loading: () => initial != null
           ? _buildContent(context, initial)
-          : TregaScaffold(
-              appBar: TregaAppBar(),
-              body: const Center(child: CircularProgressIndicator()),
-            ),
+          : const _ListingDetailSkeleton(),
       error: (e, __) {
         if (initial != null) return _buildContent(context, initial);
         // Archived listings (sold 48h+ ago) deny single-doc reads to
@@ -287,8 +312,14 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
         if (e is FirebaseException && e.code == 'permission-denied') {
           return TregaScaffold(
             appBar: TregaAppBar(),
-            body: const Center(
-                child: Text('This listing is no longer available.')),
+            body: EmptyState(
+              icon: PhosphorIconsRegular.package,
+              title: 'This listing is no longer available',
+              subtitle:
+                  'It was sold or removed. Browse the feed for similar gear.',
+              actionLabel: 'Go back',
+              onAction: () => Navigator.of(context).maybePop(),
+            ),
           );
         }
         return TregaScaffold(
@@ -343,7 +374,7 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                     itemCount: product.imageUrls.length,
                     onPageChanged: (i) => setState(() => _page = i),
                     itemBuilder: (context, i) {
-                      final image = CachedNetworkImage(
+                      final image = TregaNetworkImage(
                         imageUrl: product.imageUrls[i],
                         fit: BoxFit.cover,
                         placeholder: (context, url) => Container(
@@ -365,26 +396,40 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                           : image;
                       return GestureDetector(
                         onTap: () => _openGallery(
-                            context, product.imageUrls, i,),
+                          context,
+                          product.imageUrls,
+                          _hasVideo(listing) ? i + 1 : i,
+                          listing: listing,
+                        ),
                         child: page,
                       );
                     },
                   ),
-                  if (product.videoUrl != null)
-                    // TODO: replace with inline video_player preview.
+                  if (product.videoUrl != null &&
+                      product.videoUrl!.isNotEmpty)
+                    // W3: the badge opens the gallery on its video
+                    // slide. Photo paging above is untouched.
                     Positioned(
                       bottom: 16,
                       right: 16,
-                      child: Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: const BoxDecoration(
-                          color: AppColors.surface,
-                          shape: BoxShape.circle,
+                      child: GestureDetector(
+                        onTap: () => _openGallery(
+                          context,
+                          product.imageUrls,
+                          0,
+                          listing: listing,
                         ),
-                        child: const Icon(
-                          PhosphorIconsRegular.play,
-                          size: 20,
-                          color: AppColors.primary,
+                        child: Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: const BoxDecoration(
+                            color: AppColors.surface,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            PhosphorIconsRegular.play,
+                            size: 20,
+                            color: AppColors.primary,
+                          ),
                         ),
                       ),
                     ),
@@ -451,6 +496,11 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // Offline: the listing on screen is the saved copy.
+                  const OfflineSavedBanner(
+                    message:
+                        'You are offline, showing the saved listing',
+                  ),
                   Row(
                     children: [
                       ConditionBadge(condition: product.condition),
@@ -479,6 +529,21 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                         .displaySmall
                         ?.copyWith(color: AppColors.primary),
                   ),
+                  if (hasPriceDrop(
+                    price: listing.price,
+                    previousPrice: listing.previousPrice,
+                  )) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        PriceDropPill(
+                          price: listing.price,
+                          previousPrice: listing.previousPrice!,
+                          showWasPrice: true,
+                        ),
+                      ],
+                    ),
+                  ],
                   if (listing.negotiable)
                     Text(
                       'Negotiable, make an offer below',
@@ -496,7 +561,41 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                   ],
                   const SizedBox(height: 16),
                   _SellerInfo(sellerId: seller.id),
-                  const SizedBox(height: 16),
+                  if (_hasVideo(listing)) ...[
+                    const SizedBox(height: 20),
+                    ListingVideoCard(
+                      videoUrl: product.videoUrl!,
+                      posterUrl: product.videoPosterUrl,
+                      fallbackImageUrl: product.imageUrls.isEmpty
+                          ? null
+                          : product.imageUrls.first,
+                      durationSec: product.videoDurationSec,
+                    ),
+                  ],
+                  if (listing.serialMasked != null &&
+                      listing.serialMasked!.trim().isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    _SerialLine(listing: listing),
+                  ],
+                  const SizedBox(height: 12),
+                  ListingDistanceLine(listing: listing),
+                  const SizedBox(height: 8),
+                  // Trust entry point next to the seller and payment
+                  // context, where buyers actually look for it.
+                  TextButton.icon(
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            const HelpScreen(focusSafety: true),
+                      ),
+                    ),
+                    icon: const Icon(
+                      PhosphorIconsRegular.shieldCheck,
+                      size: 18,
+                    ),
+                    label: const Text('How Trega keeps you safe'),
+                  ),
+                  const SizedBox(height: 8),
                   Text('About this item',
                       style: Theme.of(context).textTheme.titleMedium,),
                   const SizedBox(height: 8),
@@ -560,15 +659,32 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
     );
   }
 
-  /// Opens the full-screen pinch-to-zoom photo viewer.
-  void _openGallery(BuildContext context, List<String> urls, int index) {
+  bool _hasVideo(Listing listing) =>
+      listing.product.videoUrl != null &&
+      listing.product.videoUrl!.isNotEmpty;
+
+  /// Opens the full-screen media viewer. [index] is in gallery page
+  /// space: with a video, page 0 is the video slide and photos
+  /// shift by one.
+  void _openGallery(
+    BuildContext context,
+    List<String> urls,
+    int index, {
+    Listing? listing,
+  }) {
     TregaHaptics.tap();
     Navigator.of(context).push(
       PageTransition(
         type: PageTransitionType.fade,
         duration: const Duration(milliseconds: 250),
         reverseDuration: const Duration(milliseconds: 200),
-        child: GalleryViewer(imageUrls: urls, initialIndex: index),
+        child: GalleryViewer(
+          imageUrls: urls,
+          initialIndex: index,
+          videoUrl: listing?.product.videoUrl,
+          videoPosterUrl: listing?.product.videoPosterUrl,
+          videoDurationSec: listing?.product.videoDurationSec,
+        ),
       ),
     );
   }
@@ -791,6 +907,8 @@ class _SellerInfo extends ConsumerWidget {
         final name =
             (seller?.name.isNotEmpty ?? false) ? seller!.name : 'Seller';
         final verified = seller?.isVerifiedSeller ?? false;
+        final kycVerified = seller?.isKycVerified ?? false;
+        final memberSince = seller?.joinedAt;
         return Container(
           padding: const EdgeInsets.all(16),
           // NOTE: not const, Border.all has no const constructor.
@@ -811,7 +929,7 @@ class _SellerInfo extends ConsumerWidget {
                 // full-screen photo view by URL, and capping it would
                 // soften that view.
                 if (seller?.avatarUrl?.isNotEmpty ?? false)
-                  CachedNetworkImage(
+                  TregaNetworkImage(
                     imageUrl: seller!.avatarUrl!,
                     memCacheWidth: 200,
                     memCacheHeight: 200,
@@ -864,11 +982,25 @@ class _SellerInfo extends ConsumerWidget {
                           ],
                         ],
                       ),
+                      RatingStars(
+                        ratingAvg: seller?.ratingAvg ?? 0,
+                        ratingCount: seller?.ratingCount ?? 0,
+                        size: 14,
+                      ),
+                      const SizedBox(height: 4),
                       Text(
-                        "★ ${seller?.rating.toStringAsFixed(1) ?? '-'} "
-                        '· ${seller?.reviewsCount ?? 0} reviews',
+                        _sellerTrustLine(
+                          completedSales: seller?.completedSales ?? 0,
+                          memberSince: memberSince,
+                        ),
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
+                      if (kycVerified) ...[
+                        const SizedBox(height: 6),
+                        const Row(
+                          children: [_VerifiedPill()],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -878,6 +1010,140 @@ class _SellerInfo extends ConsumerWidget {
             ),
         );
       },
+    );
+  }
+
+  /// "12 completed sales · Member since Nov 2026", dropping parts
+  /// that have no data yet instead of printing zeroes.
+  String _sellerTrustLine({
+    required int completedSales,
+    required DateTime? memberSince,
+  }) {
+    final parts = <String>[
+      if (completedSales > 0)
+        '$completedSales completed ${completedSales == 1 ? 'sale' : 'sales'}',
+      if (memberSince != null)
+        'Member since ${_monthYear(memberSince)}',
+    ];
+    if (parts.isEmpty) return 'New seller on Trega';
+    return parts.join(' · ');
+  }
+
+  String _monthYear(DateTime d) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${months[d.month - 1]} ${d.year}';
+  }
+}
+
+/// Masked serial line: "IMEI ....1234" for phones, "Serial ....1234"
+/// otherwise. The full serial never reaches buyers. The note claims
+/// only that the format was checked at listing time, never that the
+/// device itself is genuine.
+class _SerialLine extends StatelessWidget {
+  final Listing listing;
+
+  const _SerialLine({required this.listing});
+
+  @override
+  Widget build(BuildContext context) {
+    final isPhone = listing.product.categoryId == 'mobiles';
+    final label = isPhone ? 'IMEI' : 'Serial';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: AppColors.tileBackground,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(
+            PhosphorIconsRegular.fingerprint,
+            size: 18,
+            color: AppColors.primary,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '$label ${listing.serialMasked!.trim()}',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Format checked by Trega. Match it against the '
+                  'device when your order arrives. This does not '
+                  'confirm the device is genuine.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Page skeleton for a cold listing open (deep link, no cached
+/// listing object): espresso hero block plus cream sheet lines, in
+/// the real layout, so the page never flashes a blank spinner.
+class _ListingDetailSkeleton extends StatelessWidget {
+  const _ListingDetailSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    return TregaScaffold(
+      appBar: TregaAppBar(),
+      backgroundColor: AppColors.surface,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            height: 280,
+            decoration: BoxDecoration(
+              gradient: AppGradients.headerEspresso,
+            ),
+            child: const Padding(
+              padding: EdgeInsets.all(20),
+              child: ShimmerBox(
+                height: 240,
+                borderRadius: BorderRadius.all(Radius.circular(24)),
+              ),
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(20, 24, 20, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ShimmerBox(width: 120, height: 22),
+                SizedBox(height: 14),
+                ShimmerBox(width: double.infinity, height: 26),
+                SizedBox(height: 8),
+                ShimmerBox(width: 180, height: 26),
+                SizedBox(height: 18),
+                ShimmerBox(width: 150, height: 34),
+                SizedBox(height: 22),
+                ShimmerBox(width: double.infinity, height: 84),
+                SizedBox(height: 18),
+                ShimmerBox(width: double.infinity, height: 14),
+                SizedBox(height: 8),
+                ShimmerBox(width: double.infinity, height: 14),
+                SizedBox(height: 8),
+                ShimmerBox(width: 220, height: 14),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

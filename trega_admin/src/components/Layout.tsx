@@ -8,6 +8,7 @@ const NAV = [
   { to: '/', label: 'Dashboard', end: true, icon: '▦' },
   { to: '/review', label: 'Review Queue', icon: '✓' },
   { to: '/reports', label: 'Reports', icon: '⚑' },
+  { to: '/ratings', label: 'Ratings', icon: '★' },
   { to: '/listings', label: 'All Listings', icon: '▤' },
   { to: '/users', label: 'Users', icon: '◉' },
   { to: '/orders', label: 'Orders', icon: '▣' },

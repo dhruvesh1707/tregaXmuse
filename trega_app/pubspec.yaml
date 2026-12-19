@@ -1,7 +1,7 @@
 name: trega
 description: Trega, India's peer-to-peer marketplace for pre-owned gear. Buy, sell & bid on gaming, mobiles, laptops, cameras and music gear.
 publish_to: 'none'
-version: 1.0.0+10
+version: 1.0.0+11
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -32,6 +32,23 @@ dependencies:
   # Media
   image_picker: ^1.1.2
   image_cropper: ^12.2.1 # profile photo crop only, gallery stays out of the sell flow
+  video_compress: 3.1.4 # sell-flow product video: 720p compression, media info, poster frame. Pinned exact (native plugin). image_picker pickVideo has no size cap, so compression enforces 720p and the 25 MB limit. Tarball checked: namespace present, no transitive deps, no final-class extends.
+
+  # Location (sell-flow pickup capture, distance buckets)
+  # Pinned exact (native plugins). geolocator stays on 14.0.1 on purpose:
+  # 14.0.2+ pulls geolocator_linux, whose current releases need
+  # package_info_plus ^10 (win32 ^6), which share_plus 10.x forbids.
+  # 14.0.1 has no linux dependency and its platform packages still
+  # resolve to current Baseflow releases. geocoding stays on 4.0.0
+  # because 5.x removed the top-level placemarkFromCoordinates API.
+  geolocator: 14.0.1
+  geocoding: 4.0.0
+  flutter_map: 8.4.0 # OpenStreetMap pin fine-tune, no API key
+  latlong2: 0.10.1 # LatLng type used with flutter_map
+
+  # Analytics (funnel events only, no personal data in params).
+  # 11.6.0 matches the firebase_core 3.15.2 generation in the lockfile.
+  firebase_analytics: 11.6.0
 
   # iOS-style UI: Phosphor icon set (vendored, phosphor_flutter 2.0.x can't
   # compile on current Flutter stable because IconData is now final; the same

@@ -21,6 +21,7 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onRequest } from "firebase-functions/v2/https";
 import { onDocumentCreated } from "firebase-functions/v2/firestore";
 import { onDocumentUpdated } from "firebase-functions/v2/firestore";
+import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import { onObjectFinalized } from "firebase-functions/v2/storage";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import * as logger from "firebase-functions/logger";
@@ -47,21 +48,31 @@ import {
   acceptBidHandler,
   archiveSoldListingsHandler,
   cancelAcceptanceHandler,
+  confirmDeliveryHandler,
   deleteListingHandler,
   deleteOwnListingHandler,
+  editListingPriceHandler,
   expireAcceptancesHandler,
   onBidCreateHandler,
   onListingCreateHandler,
+  onListingPrivateDetailsHandler,
+  onListingUpdateHandler,
   onNotificationCreateHandler,
   placeBidHandler,
   recordListingViewHandler,
   rejectBidHandler,
   reviewListingHandler,
+  sweepStaleDraftsHandler,
+  updateListingPickupHandler,
 } from "./marketplace";
+import { hideRatingHandler, submitRatingHandler } from "./ratings";
+import { deleteSavedSearchHandler, saveSearchHandler } from "./alerts";
 import {
+  banUserHandler,
   bootstrapAdminHandler,
   sendCampaignHandler,
   setUserKycStatusHandler,
+  unbanUserHandler,
   updateOrderFulfillmentHandler,
 } from "./admin";
 import { deleteAccountHandler } from "./account";
@@ -193,6 +204,53 @@ export const onListingCreate = onDocumentCreated(
   "listings/{listingId}",
   async (event) => {
     await onListingCreateHandler(event.params.listingId, event.data?.data());
+  }
+);
+
+/**
+ * Listing updates drive the publish safety checks (a draft whose
+ * media just landed), saved-search matching and category stats when
+ * a listing goes live, and stats refreshes when it leaves live or
+ * changes price. See safety.ts for the publish sequence.
+ */
+export const onListingUpdate = onDocumentUpdated(
+  "listings/{listingId}",
+  async (event) => {
+    await onListingUpdateHandler(
+      event.params.listingId,
+      event.data?.before.data(),
+      event.data?.after.data()
+    );
+  }
+);
+
+/**
+ * The private details doc (pickup address, serial) lands in parallel
+ * with the media update during publish. This trigger re-attempts the
+ * safety checks when it arrives second, and rechecks a serial added
+ * after the checks already ran.
+ */
+export const onListingPrivateDetailsWrite = onDocumentWritten(
+  "listings/{listingId}/private/details",
+  async (event) => {
+    await onListingPrivateDetailsHandler(event.params.listingId);
+  }
+);
+
+/**
+ * Hourly: run the publish checks for drafts older than 30 minutes
+ * that have photos but never got checked (older app builds, or a
+ * publish interrupted after the media step), so nothing hangs in
+ * draft forever.
+ */
+export const sweepStaleDrafts = onSchedule(
+  {
+    schedule: "every 60 minutes",
+    region: "asia-south1",
+  },
+  async () => {
+    const { checked } = await sweepStaleDraftsHandler();
+    logger.info("sweepStaleDrafts: checked drafts", { checked });
   }
 );
 
@@ -343,6 +401,81 @@ export const recordListingView = onCall(async (request) => {
   return recordListingViewHandler(uid, { listingId: request.data?.listingId });
 });
 
+/**
+ * Seller price edit for a live or in-review listing. The only price
+ * path after publish (rules block direct client price writes):
+ * records the previous price, re-runs price sanity, and notifies
+ * favouriters on a drop.
+ */
+export const editListingPrice = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("listingEdit", { uid, ip: ipOf(request) });
+  return editListingPriceHandler(uid, {
+    listingId: request.data?.listingId,
+    price: request.data?.price,
+  });
+});
+
+/**
+ * Seller pickup-point edit: private address and coordinates plus the
+ * public city and rounded approximate coordinates. Booked shipments
+ * keep their original pickup location.
+ */
+export const updateListingPickup = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("listingEdit", { uid, ip: ipOf(request) });
+  return updateListingPickupHandler(uid, {
+    listingId: request.data?.listingId,
+    pickupAddress: request.data?.pickupAddress,
+    pickupLat: request.data?.pickupLat,
+    pickupLng: request.data?.pickupLng,
+    pickupAccuracyM: request.data?.pickupAccuracyM,
+    locationSource: request.data?.locationSource,
+  });
+});
+
+/**
+ * Buyer confirms receipt of a delivered order. Starts the 72-hour
+ * support window (deliveredAt); without a confirm, the hourly sweep
+ * auto-confirms 48 hours after the courier delivery mark.
+ */
+export const confirmDelivery = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("deliveryConfirm", { uid, ip: ipOf(request) });
+  return confirmDeliveryHandler(uid, { orderId: request.data?.orderId });
+});
+
+/** Rate the other party of a delivered order, one rating per side. */
+export const submitRating = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("ratings", { uid, ip: ipOf(request) });
+  return submitRatingHandler(uid, {
+    orderId: request.data?.orderId,
+    stars: request.data?.stars,
+    text: request.data?.text,
+  });
+});
+
+/** Save a search (query plus optional category, price cap, city). */
+export const saveSearch = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("savedSearches", { uid, ip: ipOf(request) });
+  return saveSearchHandler(uid, {
+    query: request.data?.query,
+    categoryId: request.data?.categoryId,
+    maxPrice: request.data?.maxPrice,
+    city: request.data?.city,
+  });
+});
+
+export const deleteSavedSearch = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("savedSearches", { uid, ip: ipOf(request) });
+  return deleteSavedSearchHandler(uid, {
+    searchId: request.data?.searchId,
+  });
+});
+
 // ------------------------------------------------------------- Admin ------
 // Privileged mutations for the admin panel (admin custom claim required).
 // Categories are managed directly through Firestore rules (`isAdmin()`).
@@ -405,6 +538,41 @@ export const updateOrderFulfillment = onCall(async (request) => {
     orderId: request.data?.orderId,
     status: request.data?.status,
     trackingNote: request.data?.trackingNote,
+  });
+});
+
+/**
+ * Ban a user: blocks the account, records the phone and Aadhaar
+ * identity so they cannot return on a fresh account, rejects their
+ * listings and cancels their open bids.
+ */
+export const banUser = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return banUserHandler(isAdmin, uid, {
+    uid: request.data?.uid,
+    reason: request.data?.reason,
+  });
+});
+
+export const unbanUser = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return unbanUserHandler(isAdmin, uid, {
+    uid: request.data?.uid,
+  });
+});
+
+/** Hide or unhide a rating; aggregates recompute over visible ones. */
+export const hideRating = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return hideRatingHandler(isAdmin, {
+    ratingId: request.data?.ratingId,
+    hidden: request.data?.hidden,
   });
 });
 

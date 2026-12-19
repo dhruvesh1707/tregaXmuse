@@ -23,6 +23,7 @@ import type {
   AdminUser,
   AppConfig,
   AppVersionConfig,
+  BannedIdentity,
   Bid,
   Campaign,
   Category,
@@ -34,8 +35,13 @@ import type {
   KycStatus,
   Listing,
   Order,
+  OrderFees,
+  OrderStatusHistoryEntry,
+  Rating,
   Report,
   ReportReason,
+  ReviewFlag,
+  ReviewFlagDetail,
   UserLite,
 } from '../api/types';
 
@@ -65,6 +71,11 @@ function toUserLite(id: string, d: DocumentData): UserLite {
     role: (d.role as UserLite['role']) ?? 'buyer',
     kycStatus: (d.kycStatus as KycStatus) ?? 'unverified',
     verifiedSeller: (d.verifiedSeller as boolean) ?? false,
+    ratingAvg: d.ratingAvg as number | undefined,
+    ratingCount: d.ratingCount as number | undefined,
+    completedSales: d.completedSales as number | undefined,
+    completedPurchases: d.completedPurchases as number | undefined,
+    banned: (d.banned as boolean) ?? false,
   };
 }
 
@@ -160,6 +171,24 @@ async function fetchPayoutUpi(listingId: string): Promise<string | null> {
   }
 }
 
+/** Coerces listings.reviewFlagDetails (a map of flag to evidence) into
+ * the typed shape, dropping anything that is not a plain object. */
+function toReviewFlagDetails(v: unknown): Record<string, ReviewFlagDetail> | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out: Record<string, ReviewFlagDetail> = {};
+  for (const [flag, raw] of Object.entries(v as Record<string, unknown>)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const m = raw as Record<string, unknown>;
+    const detail: ReviewFlagDetail = {};
+    if (typeof m.matchedListingId === 'string') detail.matchedListingId = m.matchedListingId;
+    if (typeof m.distance === 'number') detail.distance = m.distance;
+    if (typeof m.median === 'number') detail.median = m.median;
+    if (typeof m.sampleSize === 'number') detail.sampleSize = m.sampleSize;
+    out[flag] = detail;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function mapListing(id: string, d: DocumentData, seller: UserLite, categoryName: string): Listing {
   return {
     id,
@@ -172,6 +201,20 @@ export function mapListing(id: string, d: DocumentData, seller: UserLite, catego
     status: (d.status as Listing['status']) ?? 'draft',
     photos: (d.photos as string[]) ?? [],
     videoUrl: d.videoUrl as string | undefined,
+    videoPosterUrl: d.videoPosterUrl as string | undefined,
+    videoDurationSec: d.videoDurationSec as number | undefined,
+    photoHashes: Array.isArray(d.photoHashes)
+      ? (d.photoHashes as unknown[]).filter((h): h is string => typeof h === 'string')
+      : undefined,
+    reviewFlags: Array.isArray(d.reviewFlags)
+      ? (d.reviewFlags as unknown[]).filter((f): f is ReviewFlag => typeof f === 'string')
+      : undefined,
+    reviewFlagDetails: toReviewFlagDetails(d.reviewFlagDetails),
+    serialMasked: d.serialMasked as string | undefined,
+    locationVerified: typeof d.locationVerified === 'boolean' ? d.locationVerified : undefined,
+    city: d.city as string | undefined,
+    previousPrice: d.previousPrice as number | undefined,
+    priceUpdatedAt: tsToIso(d.priceUpdatedAt) || undefined,
     sellerId: (d.sellerId as string) ?? '',
     seller,
     rejectionReason: d.rejectionReason as string | undefined,
@@ -179,6 +222,48 @@ export function mapListing(id: string, d: DocumentData, seller: UserLite, catego
     createdAt: tsToIso(d.createdAt),
     submittedAt: d.submittedAt ? tsToIso(d.submittedAt) : undefined,
   };
+}
+
+/** Coerces orders.fees into the typed breakdown, keeping only numeric
+ * and boolean fields the backend writes. */
+function toOrderFees(v: unknown): OrderFees | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const m = v as Record<string, unknown>;
+  const num = (k: string) => (typeof m[k] === 'number' ? (m[k] as number) : undefined);
+  return {
+    promoActive: typeof m.promoActive === 'boolean' ? m.promoActive : undefined,
+    sellerPct: num('sellerPct'),
+    buyerPct: num('buyerPct'),
+    gstPct: num('gstPct'),
+    sellerCommission: num('sellerCommission'),
+    sellerCommissionGst: num('sellerCommissionGst'),
+    buyerFee: num('buyerFee'),
+    buyerFeeGst: num('buyerFeeGst'),
+    deliveryFlat: num('deliveryFlat'),
+    deliveryBuyerShare: num('deliveryBuyerShare'),
+    deliverySellerShare: num('deliverySellerShare'),
+    tds: num('tds'),
+    sellerPayout: num('sellerPayout'),
+    buyerTotal: num('buyerTotal'),
+  };
+}
+
+/** Coerces orders.statusHistory into typed entries with ISO times. */
+function toStatusHistory(v: unknown): OrderStatusHistoryEntry[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: OrderStatusHistoryEntry[] = [];
+  for (const raw of v) {
+    if (!raw || typeof raw !== 'object') continue;
+    const m = raw as Record<string, unknown>;
+    if (typeof m.status !== 'string') continue;
+    out.push({
+      status: m.status,
+      at: tsToIso(m.at),
+      by: typeof m.by === 'string' ? m.by : 'system',
+      note: typeof m.note === 'string' && m.note ? m.note : undefined,
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export async function mapOrder(id: string, d: DocumentData): Promise<Order> {
@@ -189,7 +274,7 @@ export async function mapOrder(id: string, d: DocumentData): Promise<Order> {
     fetchPickupAddress(d.listingId as string),
     fetchPayoutUpi(d.listingId as string),
   ]);
-  const fees = (d.fees as Record<string, unknown> | undefined) ?? {};
+  const fees = toOrderFees(d.fees);
   return {
     id,
     listingId: (d.listingId as string) ?? '',
@@ -221,6 +306,13 @@ export async function mapOrder(id: string, d: DocumentData): Promise<Order> {
     pickupScheduledDate: d.pickupScheduledDate as string | undefined,
     etd: d.etd as string | undefined,
     trackingNote: d.trackingNote as string | undefined,
+    paymentDeadline: tsToIso(d.paymentDeadline) || undefined,
+    paidAt: tsToIso(d.paidAt) || undefined,
+    cancelReason: d.cancelReason as string | undefined,
+    courierDeliveredAt: tsToIso(d.courierDeliveredAt) || undefined,
+    buyerConfirmedAt: tsToIso(d.buyerConfirmedAt) || undefined,
+    deliveryProof: d.deliveryProof as Order['deliveryProof'],
+    statusHistory: toStatusHistory(d.statusHistory),
     deliveredAt: tsToIso(d.deliveredAt) || undefined,
     disputeStatus: d.disputeStatus as string | undefined,
     settlementStatus: d.settlementStatus as string | undefined,
@@ -228,8 +320,9 @@ export async function mapOrder(id: string, d: DocumentData): Promise<Order> {
     settlementReference: d.settlementReference as string | undefined,
     refundStatus: d.refundStatus as string | undefined,
     refundReference: d.refundReference as string | undefined,
-    buyerTotal: d.buyerTotal as number | undefined,
-    sellerPayout: fees.sellerPayout as number | undefined,
+    fees,
+    buyerTotal: (d.buyerTotal as number | undefined) ?? fees?.buyerTotal,
+    sellerPayout: fees?.sellerPayout,
     payoutUpi,
     createdAt: tsToIso(d.createdAt),
   };
@@ -269,7 +362,48 @@ function mapAdminUser(id: string, d: DocumentData): AdminUser {
   return {
     ...toUserLite(id, d),
     kycNote: d.kycNote as string | undefined,
+    bannedAt: tsToIso(d.bannedAt) || undefined,
+    banReason: d.banReason as string | undefined,
     createdAt: tsToIso(d.createdAt),
+  };
+}
+
+export async function mapRating(id: string, d: DocumentData): Promise<Rating> {
+  const [listing, rater, ratee] = await Promise.all([
+    fetchListingLite(d.listingId as string),
+    fetchUserLite(d.raterUid as string),
+    fetchUserLite(d.rateeUid as string),
+  ]);
+  return {
+    id,
+    orderId: (d.orderId as string) ?? '',
+    listingId: (d.listingId as string) ?? '',
+    listingTitle: listing.title,
+    raterUid: (d.raterUid as string) ?? '',
+    raterName: rater.name,
+    rateeUid: (d.rateeUid as string) ?? '',
+    rateeName: ratee.name,
+    raterRole: (d.raterRole as Rating['raterRole']) ?? 'buyer',
+    stars: (d.stars as number) ?? 0,
+    text: d.text as string | undefined,
+    hidden: (d.hidden as boolean) ?? false,
+    createdAt: tsToIso(d.createdAt),
+  };
+}
+
+async function mapBannedIdentity(id: string, d: DocumentData): Promise<BannedIdentity> {
+  const uid = (d.uid as string) ?? '';
+  const user = uid ? await fetchUserLite(uid) : null;
+  return {
+    id,
+    phoneHash: (d.phoneHash as string) ?? '',
+    aadhaarFingerprint: (d.aadhaarFingerprint as string | null | undefined) ?? null,
+    uid,
+    userName: user?.name,
+    reason: d.reason as string | undefined,
+    bannedBy: d.bannedBy as string | undefined,
+    bannedAt: tsToIso(d.bannedAt),
+    active: (d.active as boolean) ?? true,
   };
 }
 
@@ -500,7 +634,14 @@ export function useListing(id: string | undefined, categories: Map<string, strin
 }
 
 export function useUsers(kyc: string, page: number, pageSize: number, search: string): Paged<AdminUser> {
-  const constraints: QueryConstraint[] = kyc === 'all' ? [] : [where('kycStatus', '==', kyc)];
+  // The 'banned' tab filters on the banned flag instead of KYC status;
+  // both stay single-field queries.
+  const constraints: QueryConstraint[] =
+    kyc === 'all'
+      ? []
+      : kyc === 'banned'
+        ? [where('banned', '==', true)]
+        : [where('kycStatus', '==', kyc)];
   return usePagedQuery<AdminUser>(
     'users',
     constraints,
@@ -550,6 +691,128 @@ export function useOrders(
       sort: byNewest,
     },
   );
+}
+
+/** Bounded full order list for the Orders attention grouping, which
+ * needs orders across every status at once. Single collection read,
+ * grouping and pagination happen client-side. */
+export function useAllOrders(fetchLimit = 400) {
+  const [rows, setRows] = useState<Order[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const unsub = onSnapshot(
+      query(collection(db, 'orders'), limit(fetchLimit)),
+      (snap) => {
+        void (async () => {
+          try {
+            const mapped = await Promise.all(snap.docs.map((d) => mapOrder(d.id, d.data())));
+            if (cancelled) return;
+            mapped.sort(byNewest);
+            setRows(mapped);
+            setError(null);
+          } catch (e) {
+            if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load orders.');
+          } finally {
+            if (!cancelled) setLoading(false);
+          }
+        })();
+      },
+      (e) => {
+        if (!cancelled) {
+          setError(e.message);
+          setLoading(false);
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [fetchLimit, tick]);
+
+  return { rows, loading, error, refresh: () => setTick((t) => t + 1) };
+}
+
+/** Ratings moderation list. The visible/hidden tabs filter on the
+ * hidden flag (single-field); everything else is client-side. */
+export function useRatings(
+  filter: string,
+  page: number,
+  pageSize: number,
+  search: string,
+): Paged<Rating> {
+  const constraints: QueryConstraint[] =
+    filter === 'visible'
+      ? [where('hidden', '==', false)]
+      : filter === 'hidden'
+        ? [where('hidden', '==', true)]
+        : [];
+  return usePagedQuery<Rating>(
+    'ratings',
+    constraints,
+    `ratings|${filter}|${page}|${search}`,
+    mapRating,
+    {
+      page,
+      pageSize,
+      search,
+      searchIn: (r) => `${r.raterName} ${r.rateeName} ${r.listingTitle} ${r.text ?? ''}`,
+      sort: byNewest,
+    },
+  );
+}
+
+/** Banned identity records (admin read, firestore.rules allows isAdmin).
+ * Holds hashes only, never raw phone or Aadhaar values. */
+export function useBannedIdentities() {
+  const [rows, setRows] = useState<BannedIdentity[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const unsub = onSnapshot(
+      query(collection(db, 'bannedIdentities'), limit(200)),
+      (snap) => {
+        void (async () => {
+          try {
+            const mapped = await Promise.all(
+              snap.docs.map((d) => mapBannedIdentity(d.id, d.data())),
+            );
+            if (cancelled) return;
+            mapped.sort((a, b) => (b.bannedAt || '').localeCompare(a.bannedAt || ''));
+            setRows(mapped);
+            setError(null);
+          } catch (e) {
+            if (!cancelled) {
+              setError(e instanceof Error ? e.message : 'Failed to load banned identities.');
+            }
+          } finally {
+            if (!cancelled) setLoading(false);
+          }
+        })();
+      },
+      (e) => {
+        if (!cancelled) {
+          setError(e.message);
+          setLoading(false);
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [tick]);
+
+  return { rows, loading, error, refresh: () => setTick((t) => t + 1) };
 }
 
 export function useBids(status: string, page: number, pageSize: number): Paged<Bid> {
@@ -766,6 +1029,177 @@ export function useDashboard() {
   return { stats, pending, orders, loading, error };
 }
 
+// ── Order attention grouping (shared by Orders page and Dashboard) ──────
+export type AttentionKind =
+  | 'payment_expiring'
+  | 'parcel_overdue'
+  | 'shipment_failed'
+  | 'dispute_open'
+  | 'settlement_ready';
+
+export const ATTENTION_LABELS: Record<AttentionKind, string> = {
+  payment_expiring: 'Payment expiring',
+  parcel_overdue: 'Parcel overdue',
+  shipment_failed: 'Shipment failed',
+  dispute_open: 'Dispute open',
+  settlement_ready: 'Settlement ready',
+};
+
+/** The order fields the attention rules read. A mapped Order satisfies
+ * this shape, and the dashboard builds it straight from raw docs so its
+ * counts stay cheap (no per-order enrichment reads). */
+export interface AttentionInput {
+  status: string;
+  paymentStatus: string;
+  paymentDeadline?: string;
+  parcelDeadline?: string;
+  shipmentStatus?: string;
+  disputeStatus?: string;
+  settlementStatus?: string;
+  deliveredAt?: string;
+  createdAt?: string;
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Which attention groups an order belongs to right now. An order can
+ * sit in more than one group (for example a failed shipment with an
+ * open dispute). */
+export function attentionKinds(o: AttentionInput, nowMs: number = Date.now()): AttentionKind[] {
+  const kinds: AttentionKind[] = [];
+  if (o.paymentStatus === 'PENDING' && o.status !== 'cancelled') {
+    const deadline =
+      o.paymentDeadline ??
+      (o.createdAt ? new Date(new Date(o.createdAt).getTime() + 24 * HOUR_MS).toISOString() : undefined);
+    if (deadline && new Date(deadline).getTime() - nowMs < 6 * HOUR_MS) {
+      kinds.push('payment_expiring');
+    }
+  }
+  if (
+    o.shipmentStatus === 'awaiting_parcel' &&
+    o.parcelDeadline &&
+    new Date(o.parcelDeadline).getTime() < nowMs
+  ) {
+    kinds.push('parcel_overdue');
+  }
+  if (o.shipmentStatus === 'failed') kinds.push('shipment_failed');
+  if (o.disputeStatus === 'open') kinds.push('dispute_open');
+  const legacyReady =
+    o.settlementStatus == null &&
+    o.status === 'delivered' &&
+    o.paymentStatus === 'SUCCESS' &&
+    o.disputeStatus !== 'open' &&
+    !!o.deliveredAt &&
+    nowMs > new Date(o.deliveredAt).getTime() + 72 * HOUR_MS;
+  if (o.settlementStatus === 'eligible' || legacyReady) kinds.push('settlement_ready');
+  return kinds;
+}
+
+/** When the order entered its current state: the last statusHistory
+ * entry when recorded, else the closest lifecycle timestamp. */
+export function orderStateSince(o: Order): string {
+  const history = o.statusHistory;
+  if (history && history.length > 0) {
+    const last = history[history.length - 1];
+    if (last.at) return last.at;
+  }
+  if (o.status === 'delivered') return o.deliveredAt ?? o.courierDeliveredAt ?? o.createdAt;
+  if (o.paymentStatus === 'PENDING') return o.createdAt;
+  return o.paidAt ?? o.createdAt;
+}
+
+export interface AttentionCounts {
+  flaggedPending: number;
+  paymentExpiring: number;
+  parcelOverdue: number;
+  shipmentFailed: number;
+  disputeOpen: number;
+  settlementReady: number;
+  /** Distinct orders in at least one attention group. */
+  attentionOrders: number;
+  /** Flagged pending listings plus distinct attention orders. */
+  total: number;
+}
+
+/** Dashboard attention counts. Cheap by design: two bounded reads (the
+ * pending queue and recent orders), counted client-side from raw fields
+ * with no per-row enrichment, matching the useDashboard pattern. */
+export function useAttentionCounts() {
+  const [counts, setCounts] = useState<AttentionCounts | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        setLoading(true);
+        const nowMs = Date.now();
+        const [pendingSnap, ordersSnap] = await Promise.all([
+          getDocs(query(collection(db, 'listings'), where('status', '==', 'pending'), limit(400))),
+          getDocs(query(collection(db, 'orders'), limit(400))),
+        ]);
+        if (cancelled) return;
+        let flaggedPending = 0;
+        pendingSnap.forEach((d) => {
+          const flags = d.data().reviewFlags;
+          if (Array.isArray(flags) && flags.length > 0) flaggedPending += 1;
+        });
+        const tally: Record<AttentionKind, number> = {
+          payment_expiring: 0,
+          parcel_overdue: 0,
+          shipment_failed: 0,
+          dispute_open: 0,
+          settlement_ready: 0,
+        };
+        let attentionOrders = 0;
+        ordersSnap.forEach((d) => {
+          const x = d.data();
+          const kinds = attentionKinds(
+            {
+              status: (x.status as string) ?? '',
+              paymentStatus: (x.paymentStatus as string) ?? '',
+              paymentDeadline: tsToIso(x.paymentDeadline) || undefined,
+              parcelDeadline: tsToIso(x.parcelDeadline) || undefined,
+              shipmentStatus: x.shipmentStatus as string | undefined,
+              disputeStatus: x.disputeStatus as string | undefined,
+              settlementStatus: x.settlementStatus as string | undefined,
+              deliveredAt: tsToIso(x.deliveredAt) || undefined,
+              createdAt: tsToIso(x.createdAt) || undefined,
+            },
+            nowMs,
+          );
+          if (kinds.length > 0) attentionOrders += 1;
+          for (const k of kinds) tally[k] += 1;
+        });
+        setCounts({
+          flaggedPending,
+          paymentExpiring: tally.payment_expiring,
+          parcelOverdue: tally.parcel_overdue,
+          shipmentFailed: tally.shipment_failed,
+          disputeOpen: tally.dispute_open,
+          settlementReady: tally.settlement_ready,
+          attentionOrders,
+          total: flaggedPending + attentionOrders,
+        });
+        setError(null);
+      } catch (e) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : 'Failed to load attention counts.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [tick]);
+
+  return { counts, loading, error, refresh: () => setTick((t) => t + 1) };
+}
+
 // ── Cloud Functions callables (exact names from trega_functions/src/index.ts) ──
 const reviewListingFn = httpsCallable<{ listingId: string; decision: 'approve' | 'reject'; reason?: string }, { status: string }>(
   functions,
@@ -845,6 +1279,53 @@ export async function sendCampaign(
 export async function setUserKyc(uid: string, status: 'verified' | 'rejected', note?: string): Promise<void> {
   try {
     await setUserKycStatusFn({ uid, status, note });
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const banUserFn = httpsCallable<{ uid: string; reason: string }, { banned: boolean }>(
+  functions,
+  'banUser',
+);
+const unbanUserFn = httpsCallable<{ uid: string }, { banned: boolean }>(
+  functions,
+  'unbanUser',
+);
+
+/** Ban a user: sets users.banned, records a bannedIdentities entry from
+ * the phone hash and KYC fingerprint, rejects their live listings and
+ * cancels their open bids (all server-side). */
+export async function banUser(uid: string, reason: string): Promise<void> {
+  try {
+    await banUserFn({ uid, reason });
+    userCache.delete(uid);
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+/** Lift a ban: clears users.banned and deactivates the identity record.
+ * Listings rejected at ban time stay rejected. */
+export async function unbanUser(uid: string): Promise<void> {
+  try {
+    await unbanUserFn({ uid });
+    userCache.delete(uid);
+  } catch (e) {
+    throw new Error(callableError(e));
+  }
+}
+
+const hideRatingFn = httpsCallable<{ ratingId: string; hidden: boolean }, { hidden: boolean }>(
+  functions,
+  'hideRating',
+);
+
+/** Hide or unhide a rating. Hidden ratings stay readable by admins and
+ * the rater only. */
+export async function setRatingHidden(ratingId: string, hidden: boolean): Promise<void> {
+  try {
+    await hideRatingFn({ ratingId, hidden });
   } catch (e) {
     throw new Error(callableError(e));
   }

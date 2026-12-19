@@ -6,14 +6,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_app_bar.dart';
 import '../../../core/models/listing.dart';
-import '../../../core/models/product.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_gradients.dart';
+import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/no_internet_state.dart';
 import '../../../core/widgets/product_card.dart';
 import '../../home/providers/listing_providers.dart';
+import '../../home/widgets/listing_filter_bar.dart';
 import '../../listing_detail/screens/listing_detail_screen.dart';
+import '../../profile/screens/saved_searches_screen.dart';
 
 /// Search over live listings with condition filters.
 ///
@@ -23,15 +25,31 @@ import '../../listing_detail/screens/listing_detail_screen.dart';
 class SearchScreen extends ConsumerStatefulWidget {
   static const String routeName = '/search';
 
-  const SearchScreen({super.key});
+  /// Preset from a saved search tap. The named route builds the
+  /// plain screen; saved searches push this with values filled in.
+  final String initialQuery;
+  final FeedFilter initialFilter;
+
+  const SearchScreen({
+    super.key,
+    this.initialQuery = '',
+    this.initialFilter = const FeedFilter(),
+  });
 
   @override
   ConsumerState<SearchScreen> createState() => _SearchScreenState();
 }
 
 class _SearchScreenState extends ConsumerState<SearchScreen> {
-  final _controller = TextEditingController();
-  Condition? _conditionFilter;
+  late final TextEditingController _controller;
+  late FeedFilter _filter;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialQuery);
+    _filter = widget.initialFilter;
+  }
 
   @override
   void dispose() {
@@ -41,16 +59,20 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   List<Listing> _applyFilters(List<Listing> listings) {
     final q = _controller.text.trim().toLowerCase();
-    return listings.where((l) {
-      if (_conditionFilter != null &&
-          l.product.condition != _conditionFilter) {
-        return false;
-      }
-      if (q.isEmpty) return true;
+    final byFilter = applyFeedFilter(listings, _filter);
+    if (q.isEmpty) return byFilter;
+    return byFilter.where((l) {
       final haystack =
           '${l.product.title} ${l.product.description}'.toLowerCase();
       return haystack.contains(q);
     }).toList();
+  }
+
+  void _clearAll() {
+    setState(() {
+      _controller.clear();
+      _filter = const FeedFilter();
+    });
   }
 
   @override
@@ -138,30 +160,50 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     },
                   ),
                 ),
-                SizedBox(
-                  height: 48,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 16, vertical: 6),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                  child: Row(
                     children: [
-                      _filterChip(context, 'All', _conditionFilter == null,
-                          () {
-                        setState(() => _conditionFilter = null);
-                      }),
-                      ...Condition.values.map(
-                        (c) => _filterChip(
-                          context,
-                          c.label,
-                          _conditionFilter == c,
-                          () => setState(() => _conditionFilter = c),
+                      TextButton.icon(
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const SavedSearchesScreen(),
+                          ),
                         ),
+                        icon: const Icon(
+                          PhosphorIconsRegular.bell,
+                          size: 16,
+                          color: AppColors.accent,
+                        ),
+                        label: const Text(
+                          'Saved searches',
+                          style: TextStyle(color: Colors.white),
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        'Get alerts for new matches',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: AppColors.onEspressoSecondary,
+                            ),
                       ),
                     ],
                   ),
                 ),
               ],
             ),
+          ),
+          // Shared filter bar on the cream body: price, condition,
+          // city, category, plus Save search for the current query.
+          ListingFilterBar(
+            filter: _filter,
+            cities: feedCities(
+              liveAsync.valueOrNull ?? const <Listing>[],
+            ),
+            categories:
+                ref.watch(categoriesProvider).valueOrNull,
+            saveQuery: _controller.text,
+            onChanged: (f) => setState(() => _filter = f),
           ),
           Expanded(
             child: liveAsync.isLoading
@@ -187,16 +229,13 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                             ref.invalidate(liveListingsProvider),
                       )
                     : results.isEmpty
-                        ? Center(
-                            child: Text(
-                              'No matches. Try another search.',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodyMedium
-                                  ?.copyWith(
-                                    color: AppColors.textSecondary,
-                                  ),
-                            ),
+                        ? EmptyState(
+                            icon: PhosphorIconsRegular.magnifyingGlass,
+                            title: 'No matches',
+                            subtitle:
+                                'Nothing live matches this search right now. Save the search to get an alert when one is listed, or clear it to browse everything.',
+                            actionLabel: 'Clear search and filters',
+                            onAction: _clearAll,
                           )
                         : EasyRefresh(
                             header: const ClassicHeader(
@@ -244,48 +283,4 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     );
   }
 
-  Widget _filterChip(
-    BuildContext context,
-    String label,
-    bool selected,
-    VoidCallback onTap,
-  ) {
-    // Flat solid pill on the espresso header zone: amber when selected,
-    // white when not, dark label in both states. The Row centers the
-    // label vertically inside the horizontal list's tight height, and
-    // the ConstrainedBox keeps the 44pt minimum touch target.
-    const radius = BorderRadius.all(Radius.circular(999));
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: Pressable(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-          child: Material(
-            color: selected ? AppColors.accent : AppColors.surface,
-            borderRadius: radius,
-            child: InkWell(
-              borderRadius: radius,
-              onTap: onTap,
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      label,
-                      style: const TextStyle(
-                        color: AppColors.textPrimary,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

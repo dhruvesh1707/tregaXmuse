@@ -11,7 +11,13 @@ import 'package:image_picker/image_picker.dart';
 
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_app_bar.dart';
+import '../../../core/analytics/analytics_service.dart';
+import '../../../core/config/app_config.dart';
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/location/location_capture.dart';
+import '../../../core/location/pickup_location_section.dart';
+import '../../../core/media/photo_hash.dart';
+import '../../../core/media/video_pipeline.dart';
 import '../../../core/marketplace/fee_config.dart';
 import '../../../core/listings/listing_questions.dart';
 import '../../../core/models/category.dart';
@@ -35,11 +41,12 @@ import '../../profile/screens/kyc_screen.dart';
 /// 5) Pickup address  6) Review & publish.
 ///
 /// Media is captured with the camera only, gallery uploads are disabled by
-/// policy (trust & safety). Media uploads to Firebase Storage
-/// (`listingMedia/{listingId}/…`), then the URLs are attached to the
-/// listing document in Firestore, which the `onListingCreate` trigger flips
-/// to `live` immediately, no pre-review gate. The team monitors new
-/// listings and flags/removes suspicious ones after the fact.
+/// policy (trust & safety). A short product video is required for new
+/// listings (the `videoRequired` feature flag can roll that back). Media
+/// uploads to Firebase Storage (`listingMedia/{listingId}/…`), then one
+/// final update attaches photos, photo hashes, video and location to the
+/// listing document; the server runs its safety checks on that update
+/// and flips the listing to `live` or `pending` for review.
 ///
 /// The pickup address is captured as structured fields (street, landmark,
 /// city, state, PIN) and stored under `listings/{id}/private/details`
@@ -127,7 +134,42 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
   // Payout UPI ID, prefilled from the seller's saved value, saved back
   // on publish. Owner-only, like the pickup address.
   final _upiController = TextEditingController();
+  // Serial number or IMEI for categories that capture one
+  // (mobiles, laptops, cameras, gaming). Full value goes to
+  // private/details; only the masked form is public.
+  final _serialController = TextEditingController();
+  String? _serialError;
   String? _selectedSavedAddressId;
+
+  /// The prepared product video (compressed, with poster), once
+  /// the seller records one. Null until then.
+  ProcessedVideo? _processedVideo;
+  bool _videoProcessing = false;
+  double? _videoCompressProgress;
+  String? _videoError;
+
+  /// The chosen pickup location: GPS point or explicit manual
+  /// fallback. Null until the seller picks one.
+  PickupLocationData? _pickupLocation;
+
+  /// New-seller limit state, loaded on entry and refreshed at
+  /// publish. Null while loading or when the read failed; the
+  /// server enforces the same cap either way.
+  int? _completedSales;
+  int? _activeListings;
+
+  /// Publish resume state. A failed publish keeps the draft id and
+  /// every finished upload, so Retry continues where it stopped
+  /// instead of creating a second draft. Changing media, serial,
+  /// location or address clears the finished steps.
+  String? _publishListingId;
+  List<String>? _uploadedPhotoUrls;
+  String? _uploadedVideoUrl;
+  String? _uploadedPosterUrl;
+  bool _posterDone = false;
+  String? _publishStageLabel;
+  double? _publishProgress;
+  bool _publishFailed = false;
 
   String? _categoryId;
   /// Guided description answers, keyed by question id, plus the
@@ -163,6 +205,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
     _addrStateController.dispose();
     _addrPinController.dispose();
     _upiController.dispose();
+    _serialController.dispose();
     super.dispose();
   }
 
@@ -186,8 +229,106 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
     );
     if (file == null) return;
     setState(() => _pickedMedia.add(file));
+    _resetPublishUploads();
     _saveDraft();
   }
+
+  /// Camera-only product video, capped at 45 seconds by the
+  /// recorder, then validated and compressed to 720p by
+  /// [VideoPipeline]. Every failure renders in [_videoError] next
+  /// to the video section, never silently.
+  Future<void> _pickVideo() async {
+    if (_videoProcessing) return;
+    setState(() => _videoError = null);
+    final file = await ImagePicker().pickVideo(
+      source: ImageSource.camera,
+      maxDuration: const Duration(seconds: VideoPipeline.maxDurationSec),
+    );
+    if (file == null) return;
+    setState(() {
+      _videoProcessing = true;
+      _videoCompressProgress = 0;
+    });
+    try {
+      final processed = await VideoPipeline.process(
+        file.path,
+        onProgress: (progress) {
+          if (mounted) {
+            setState(() => _videoCompressProgress = progress);
+          }
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _processedVideo = processed;
+        _videoProcessing = false;
+        _videoCompressProgress = null;
+        _error = null;
+      });
+      _resetPublishUploads();
+      _saveDraft();
+    } on VideoProcessingException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _videoProcessing = false;
+        _videoCompressProgress = null;
+        _videoError = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _videoProcessing = false;
+        _videoCompressProgress = null;
+        _videoError =
+            'The video could not be prepared. Please record it again.';
+      });
+    }
+  }
+
+  void _removeVideo() {
+    setState(() {
+      _processedVideo = null;
+      _videoError = null;
+    });
+    _resetPublishUploads();
+    _saveDraft();
+  }
+
+  /// Clears finished publish steps after the seller changes
+  /// anything that feeds them. The draft listing id is kept, so a
+  /// retry reuses the same draft instead of orphaning a new one.
+  void _resetPublishUploads() {
+    _uploadedPhotoUrls = null;
+    _uploadedVideoUrl = null;
+    _uploadedPosterUrl = null;
+    _posterDone = false;
+    _publishFailed = false;
+  }
+
+  /// Loads the seller's completed-sales count and active listing
+  /// count for the new-seller limit banner. Best-effort: publish
+  /// re-checks before creating anything.
+  Future<void> _loadSellerLimits() async {
+    final uid = ref.read(currentUidProvider);
+    if (uid == null) return;
+    try {
+      final firestore = ref.read(firestoreServiceProvider);
+      final me = await firestore.getUser(uid);
+      final count = await firestore.countSellerActiveListings(uid);
+      if (!mounted) return;
+      setState(() {
+        _completedSales = me?.completedSales;
+        _activeListings = count;
+      });
+    } catch (_) {
+      // The banner simply stays hidden; publish still enforces.
+    }
+  }
+
+  bool get _isNewSeller => _completedSales != null && _completedSales == 0;
+
+  FeatureFlags get _flags =>
+      ref.read(featureFlagsProvider).valueOrNull ?? FeatureFlags.defaults;
 
   double? get _parsedPrice {
     final digits = _priceController.text.replaceAll(RegExp(r'[^0-9]'), '');
@@ -228,10 +369,37 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
           return false;
         }
         return true;
+      case 1:
+        if (_pickedMedia.isEmpty) {
+          setState(() => _error = 'Add at least one photo of your item.');
+          return false;
+        }
+        if (_videoProcessing) {
+          setState(
+              () => _error = 'Wait for the video to finish preparing.',);
+          return false;
+        }
+        if (_flags.videoRequired && _processedVideo == null) {
+          setState(() => _error =
+              'Record a short video of your item working. Buyers trust listings with video.',);
+          return false;
+        }
+        return true;
       case 2:
         if (_titleController.text.trim().isEmpty) {
           setState(() => _error = 'Give your item a title.');
           return false;
+        }
+        if (categoryNeedsSerial(_categoryId)) {
+          final serialError =
+              validateSerial(_categoryId, _serialController.text);
+          if (serialError != null) {
+            setState(() {
+              _serialError = serialError;
+              _error = serialError;
+            });
+            return false;
+          }
         }
         if (_categoryId != null) {
           final missing = questionsForCategory(_categoryId!)
@@ -260,6 +428,11 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
         }
         return true;
       case 4:
+        if (_pickupLocation == null) {
+          setState(() => _error =
+              'Confirm your pickup location: use GPS, or choose manual entry.',);
+          return false;
+        }
         if (_addrLine1Controller.text.trim().length < 6) {
           setState(() => _error =
               'Add your house/flat and street so we can pick up the item.',);
@@ -280,7 +453,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
         }
         return true;
       default:
-        return true; // photos (1) are optional; review (5) publishes.
+        return true; // review (5) publishes.
     }
   }
 
@@ -297,6 +470,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
       _addrStateController,
       _addrPinController,
       _upiController,
+      _serialController,
     ]) {
       c.addListener(_saveDraft);
     }
@@ -304,6 +478,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
         .addListener(() => _onSellPinChanged(_addrPinController.text));
     _restoreDraft();
     _prefillSavedPayout();
+    _loadSellerLimits();
   }
 
   /// Prefills the payout UPI field from the seller's saved value, if any.
@@ -343,9 +518,19 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
           'state': _addrStateController.text,
           'pin': _addrPinController.text,
           'upi': _upiController.text,
+          'serial': _serialController.text,
           'answers': _specAnswers,
           'skipped': _skippedQuestions.toList(),
           'photos': _pickedMedia.map((m) => m.path).toList(),
+          'video': _processedVideo == null
+              ? null
+              : {
+                  'path': _processedVideo!.file.path,
+                  'posterPath': _processedVideo!.posterFile?.path,
+                  'durationSec': _processedVideo!.durationSec,
+                  'sizeBytes': _processedVideo!.sizeBytes,
+                },
+          'location': _pickupLocation?.toJson(),
         }),
       );
     } catch (_) {}
@@ -362,11 +547,15 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
       final data = jsonDecode(raw) as Map<String, dynamic>;
       bool nonEmpty(Object? v) => v is String && v.isNotEmpty;
       final photos = (data['photos'] as List?)?.cast<String>() ?? const [];
+      final videoData = data['video'] as Map<String, dynamic>?;
+      final videoPath = videoData?['path'] as String?;
+      final hasVideo = videoPath != null && File(videoPath).existsSync();
       final hasContent = nonEmpty(data['title']) ||
           nonEmpty(data['description']) ||
           nonEmpty(data['price']) ||
           nonEmpty(data['categoryId']) ||
-          photos.isNotEmpty;
+          photos.isNotEmpty ||
+          hasVideo;
       if (!hasContent || !mounted) return;
       void fill(TextEditingController c, Object? v) {
         if (nonEmpty(v)) c.text = v as String;
@@ -417,6 +606,22 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
         fill(_addrStateController, data['state']);
         fill(_addrPinController, data['pin']);
         fill(_upiController, data['upi']);
+        fill(_serialController, data['serial']);
+        if (hasVideo) {
+          final posterPath = videoData?['posterPath'] as String?;
+          _processedVideo = ProcessedVideo(
+            file: File(videoPath!),
+            posterFile: posterPath != null && File(posterPath).existsSync()
+                ? File(posterPath)
+                : null,
+            durationSec: (videoData?['durationSec'] as num?)?.toInt() ?? 0,
+            sizeBytes: (videoData?['sizeBytes'] as num?)?.toInt() ?? 0,
+          );
+        }
+        final locationData = data['location'] as Map<String, dynamic>?;
+        if (locationData != null) {
+          _pickupLocation = PickupLocationData.fromJson(locationData);
+        }
         _pickedMedia
           ..clear()
           ..addAll(
@@ -503,7 +708,14 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
       _addrStateController.clear();
       _addrPinController.clear();
       _upiController.clear();
+      _serialController.clear();
+      _serialError = null;
       _pickedMedia.clear();
+      _processedVideo = null;
+      _videoError = null;
+      _pickupLocation = null;
+      _publishListingId = null;
+      _resetPublishUploads();
       _selectedSavedAddressId = null;
       _error = null;
     });
@@ -571,7 +783,21 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
                 _addrCityController.text = a.city;
                 _addrStateController.text = a.state;
                 _addrPinController.text = a.pincode;
+                // A saved address with a GPS point brings it along;
+                // without one, the address counts as manual entry
+                // and the seller can still upgrade with GPS.
+                _pickupLocation = a.hasLocation
+                    ? PickupLocationData(
+                        lat: a.lat,
+                        lng: a.lng,
+                        accuracyM: a.accuracyM,
+                        capturedAt: a.locationCapturedAt,
+                        verified: a.locationVerified,
+                      )
+                    : const PickupLocationData.manual();
               });
+              _resetPublishUploads();
+              _saveDraft();
             },
           ),
         );
@@ -624,6 +850,36 @@ static bool _isValidUpi(String upi) =>
       setState(() => _error = 'Pick a category for your listing.');
       return;
     }
+    if (_pickedMedia.isEmpty) {
+      setState(() => _error = 'Add at least one photo of your item.');
+      return;
+    }
+    if (_videoProcessing) {
+      setState(() => _error = 'Wait for the video to finish preparing.');
+      return;
+    }
+    if (_flags.videoRequired && _processedVideo == null) {
+      setState(() => _error =
+          'Record a short video of your item working. Buyers trust listings with video.',);
+      return;
+    }
+    String? serialNumber;
+    if (categoryNeedsSerial(_categoryId)) {
+      final serialError = validateSerial(_categoryId, _serialController.text);
+      if (serialError != null) {
+        setState(() {
+          _serialError = serialError;
+          _error = serialError;
+        });
+        return;
+      }
+      serialNumber = normalizeSerial(_serialController.text);
+    }
+    if (_pickupLocation == null) {
+      setState(() => _error =
+          'Confirm your pickup location: use GPS, or choose manual entry.',);
+      return;
+    }
     if (line1.length < 6) {
       setState(() => _error =
           'Add your house/flat and street so we can pick up the item.',);
@@ -672,19 +928,45 @@ static bool _isValidUpi(String upi) =>
       Navigator.of(context).pushNamed(KycScreen.routeName);
       return;
     }
+    // New-seller cap, re-checked at publish so the banner count can
+    // never be stale. The server enforces the same cap; this check
+    // exists so the seller hears it from us, with a reason, instead
+    // of watching a publish fail.
+    if (me.isNewSeller) {
+      final active = await ref
+          .read(firestoreServiceProvider)
+          .countSellerActiveListings(uid);
+      if (!mounted) return;
+      setState(() {
+        _completedSales = me.completedSales;
+        _activeListings = active;
+      });
+      if (active >= 3) {
+        setState(() => _error =
+            'New sellers can have up to 3 live listings. '
+            'Complete a sale or remove a listing to add another.',);
+        return;
+      }
+    }
     setState(() {
       _publishing = true;
+      _publishFailed = false;
       _error = null;
+      _publishStageLabel = 'Starting';
+      _publishProgress = null;
     });
     try {
       final firestore = ref.read(firestoreServiceProvider);
       final storage = ref.read(storageServiceProvider);
+      final location = _pickupLocation!;
 
-      // 1) Create the listing doc (status = draft). The
-      //    `onListingCreate` trigger flips it to `live` immediately,
-      //    listings go public on publish; the team flags suspicious ones
-      //    after the fact.
-      final listingId = await firestore.createListingDraft(
+      // 1) Create the listing doc (status = draft) once. A retry
+      //    after a failed upload reuses the same draft and
+      //    refreshes its fields, so edits made since the failure
+      //    are what actually publishes.
+      final isRetry = _publishListingId != null;
+      final listingId = _publishListingId ??=
+          await firestore.createListingDraft(
         sellerId: uid,
         title: title,
         description: _descriptionController.text.trim(),
@@ -695,13 +977,74 @@ static bool _isValidUpi(String upi) =>
         city: city,
         specs: _answeredSpecs(),
       );
+      if (isRetry) {
+        await firestore.updateListingDraftFields(
+          listingId: listingId,
+          title: title,
+          description: _descriptionController.text.trim(),
+          categoryId: _categoryId!,
+          price: price,
+          condition: _condition.wireValue,
+          negotiable: _negotiable,
+          city: city,
+          specs: _answeredSpecs(),
+        );
+      }
 
-      // 2) Upload media to Storage, then attach URLs to the listing.
-      // 3) Owner-only pickup address, never on the public listing doc.
-      // 4) Remember the address + UPI for next time (dedupe addresses).
-      // These three only depend on the listing id, never on each
-      // other, so they run together instead of one after another.
-      // Any failure lands in the catch below, same as before.
+      // 2) Photo hashes, computed on-device. Pure Dart dHash; the
+      //    server compares them across sellers.
+      _setPublishStage('Preparing photos', null);
+      final photoHashes = await PhotoHash.hashFiles(
+        _pickedMedia.map((m) => m.path).toList(),
+      );
+
+      // 3) Uploads. Each finished step is remembered, so Retry
+      //    after a network drop continues instead of restarting.
+      if (_uploadedPhotoUrls == null) {
+        _setPublishStage('Uploading photos', 0);
+        _uploadedPhotoUrls = await storage.uploadListingImages(
+          listingId,
+          _pickedMedia,
+          onProgress: (progress) =>
+              _setPublishStage('Uploading photos', progress),
+        );
+      }
+      final video = _processedVideo;
+      if (video != null && _uploadedVideoUrl == null) {
+        _setPublishStage('Uploading video', 0);
+        _uploadedVideoUrl = await storage.uploadListingVideo(
+          listingId,
+          video.file,
+          onProgress: (progress) =>
+              _setPublishStage('Uploading video', progress),
+        );
+        TregaAnalytics.videoUploaded(
+          durationSec: video.durationSec,
+          sizeBytes: video.sizeBytes,
+        );
+      }
+      if (video != null && !_posterDone) {
+        // A failed poster upload must not fail the publish; the
+        // detail screen shows a placeholder until a poster exists.
+        try {
+          if (video.posterFile != null) {
+            _uploadedPosterUrl = await storage.uploadListingVideoPoster(
+              listingId,
+              video.posterFile!,
+            );
+          }
+        } catch (_) {
+          _uploadedPosterUrl = null;
+        }
+        _posterDone = true;
+      }
+
+      // 4) Owner-only details: pickup address, full serial and the
+      //    precise pickup point, never on the public listing doc.
+      //    The payout UPI rides along so the team can release this
+      //    sale's payout even if the seller changes it later. The
+      //    address and UPI are also remembered for next time.
+      _setPublishStage('Saving pickup details', null);
       final address = SavedAddress(
         id: '',
         line1: line1,
@@ -710,17 +1053,13 @@ static bool _isValidUpi(String upi) =>
         state: state,
         pincode: pin,
         createdAt: DateTime.now(),
+        lat: location.lat,
+        lng: location.lng,
+        accuracyM: location.accuracyM,
+        locationVerified: location.verified,
+        locationCapturedAt: location.capturedAt,
       );
       await Future.wait<void>([
-        // Uploads (parallel inside) then attach the URLs.
-        _pickedMedia.isEmpty
-            ? Future<void>.value()
-            : storage.uploadListingImages(listingId, _pickedMedia).then(
-                  (imageUrls) =>
-                      firestore.updateListingMedia(listingId, imageUrls),
-                ),
-        // The payout UPI rides along so the team can release this
-        // sale's payout even if the seller changes it later.
         firestore.saveListingPrivateDetails(
           listingId,
           pickupAddress: {
@@ -731,12 +1070,48 @@ static bool _isValidUpi(String upi) =>
             'pincode': pin,
             'payoutUpi': upi,
           },
+          serialNumber: serialNumber,
+          pickupLat: location.lat,
+          pickupLng: location.lng,
+          pickupAccuracyM: location.accuracyM,
+          pickupCapturedAt: location.capturedAt,
+          locationSource: location.source,
         ),
         _rememberAddressAndUpi(uid, address, upi),
       ]);
 
+      // 5) One final update attaches everything together. The
+      //    server runs its safety checks on this update and flips
+      //    the listing to live, or to pending when a check flags
+      //    it for review.
+      _setPublishStage('Publishing', null);
+      await firestore.publishListingMedia(
+        listingId: listingId,
+        photoUrls: _uploadedPhotoUrls!,
+        photoHashes: photoHashes,
+        videoUrl: _uploadedVideoUrl,
+        videoPosterUrl: _uploadedPosterUrl,
+        videoDurationSec: video?.durationSec,
+        serialMasked: serialNumber == null ? null : maskSerial(serialNumber),
+        city: city,
+        pickupLatApprox: location.latApprox,
+        pickupLngApprox: location.lngApprox,
+        locationVerified: location.verified,
+      );
+      TregaAnalytics.listingCreated(
+        categoryId: _categoryId!,
+        price: price,
+        hasVideo: video != null,
+        locationVerified: location.verified,
+      );
+
       if (!mounted) return;
-      // Celebration beats a snackbar: the listing is live, take a beat.
+      setState(() {
+        _publishing = false;
+        _publishStageLabel = null;
+        _publishProgress = null;
+      });
+      // Celebration beats a snackbar: the listing is published.
       await showGlassDialog(
         context: context,
         barrierDismissible: false,
@@ -747,11 +1122,248 @@ static bool _isValidUpi(String upi) =>
       Navigator.of(context).pop();
     } catch (e) {
       if (!mounted) return;
+      // The draft and every finished upload survive in the resume
+      // state above, so Retry publish continues where this stopped.
       setState(() {
         _publishing = false;
-        _error = 'Could not publish. Check your connection and try again.';
+        _publishFailed = true;
+        _publishStageLabel = null;
+        _publishProgress = null;
+        _error =
+            'Publishing stopped partway. Check your connection and tap Retry publish. Your details are saved.';
       });
     }
+  }
+
+  void _setPublishStage(String label, double? progress) {
+    if (!mounted) return;
+    setState(() {
+      _publishStageLabel = label;
+      _publishProgress = progress;
+    });
+  }
+
+  /// Product video block on the media step: guided prompts, the
+  /// record button, compression progress, and the finished clip
+  /// with Retake and Remove. Every failure renders here.
+  Widget _buildVideoSection() {
+    final textTheme = Theme.of(context).textTheme;
+    final video = _processedVideo;
+    final required =
+        (ref.watch(featureFlagsProvider).valueOrNull ??
+                FeatureFlags.defaults)
+            .videoRequired;
+    Widget promptRow(String text) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Row(
+          children: [
+            const Icon(
+              PhosphorIconsRegular.checkCircle,
+              size: 16,
+              color: AppColors.primary,
+            ),
+            const SizedBox(width: 8),
+            Expanded(child: Text(text, style: textTheme.bodyMedium)),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        // NOTE: not const, Border.all has no const constructor.
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: AppColors.divider),
+        boxShadow: AppShadows.soft,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Product video',
+                  style: textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (required)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.accentSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    'Required',
+                    style: textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Record up to ${VideoPipeline.maxDurationSec} seconds with your camera:',
+            style: textTheme.bodySmall?.copyWith(
+              color: AppColors.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          promptRow('Show all sides'),
+          promptRow('Show it working'),
+          promptRow('Show any defects'),
+          const SizedBox(height: 8),
+          if (_videoProcessing) ...[
+            Text(
+              _videoCompressProgress == null
+                  ? 'Preparing your video...'
+                  : 'Preparing your video... ${(_videoCompressProgress! * 100).round()}%',
+              style: textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: _videoCompressProgress,
+                minHeight: 6,
+                backgroundColor: AppColors.divider,
+                valueColor: const AlwaysStoppedAnimation<Color>(
+                  AppColors.accent,
+                ),
+              ),
+            ),
+          ] else if (video != null) ...[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: video.posterFile != null
+                      ? Image.file(
+                          video.posterFile!,
+                          width: 96,
+                          height: 96,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => Container(
+                            width: 96,
+                            height: 96,
+                            color: AppColors.primarySoft,
+                            child: const Icon(
+                              PhosphorIconsRegular.play,
+                              color: AppColors.primary,
+                            ),
+                          ),
+                        )
+                      : Container(
+                          width: 96,
+                          height: 96,
+                          color: AppColors.primarySoft,
+                          child: const Icon(
+                            PhosphorIconsRegular.play,
+                            color: AppColors.primary,
+                          ),
+                        ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            PhosphorIconsRegular.checkCircle,
+                            size: 18,
+                            color: AppColors.success,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Video ready',
+                            style: textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${video.durationSec} seconds · ${(video.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB',
+                        style: textTheme.bodySmall?.copyWith(
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton(
+                            onPressed: _pickVideo,
+                            child: const Text('Retake'),
+                          ),
+                          TextButton(
+                            onPressed: _removeVideo,
+                            child: const Text('Remove'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ] else ...[
+            TregaButton(
+              label: 'Record video',
+              icon: PhosphorIconsRegular.camera,
+              onPressed: _pickVideo,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'A real video of your item working builds buyer trust and sells faster.',
+              style: textTheme.bodySmall?.copyWith(
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ],
+          if (_videoError != null) ...[
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(
+                  PhosphorIconsRegular.warningCircle,
+                  color: AppColors.error,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _videoError!,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: AppColors.error,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   /// Guided questions for the selected category, with a live preview
@@ -1256,6 +1868,75 @@ static bool _isValidUpi(String upi) =>
                 ),
               ),
             ),
+          if (_isNewSeller)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: AppColors.accentSoft,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(color: AppColors.divider),
+                  boxShadow: AppShadows.soft,
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(PhosphorIconsRegular.info,
+                        color: AppColors.primary, size: 20,),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'New seller: you can have up to 3 live listings'
+                        '${_activeListings != null ? ' ($_activeListings of 3 used)' : ''}. '
+                        'Items over ${formatINR(20000)} get a quick team review before going live.',
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (_publishing && _publishStageLabel != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _publishProgress == null
+                        ? '$_publishStageLabel...'
+                        : '$_publishStageLabel ${(_publishProgress! * 100).round()}%',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: _publishProgress,
+                      minHeight: 6,
+                      backgroundColor: AppColors.divider,
+                      valueColor: const AlwaysStoppedAnimation<Color>(
+                        AppColors.accent,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (_publishFailed && !_publishing)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: TregaButton(
+                label: 'Retry publish',
+                onPressed: _publish,
+              ),
+            ),
           Expanded(
             child: Stepper(
               currentStep: _step,
@@ -1359,6 +2040,8 @@ static bool _isValidUpi(String upi) =>
                                       // question set, drop old answers.
                                       if (_categoryId != c.id) {
                                         _resetSpecAnswers();
+                                        _serialController.clear();
+                                        _serialError = null;
                                       }
                                       _categoryId = c.id;
                                       _error = null;
@@ -1420,6 +2103,7 @@ static bool _isValidUpi(String upi) =>
                                         onTap: () {
                                         setState(() => _pickedMedia
                                             .removeAt(e.key));
+                                        _resetPublishUploads();
                                         _saveDraft();
                                       },
                                         child: Container(
@@ -1482,6 +2166,8 @@ static bool _isValidUpi(String upi) =>
                         style:
                             Theme.of(context).textTheme.bodySmall,
                       ),
+                      const SizedBox(height: 20),
+                      _buildVideoSection(),
                     ],
                     ),
                   ),
@@ -1530,6 +2216,53 @@ static bool _isValidUpi(String upi) =>
                       ),
                       const SizedBox(height: 12),
                       _buildQuestionSection(),
+                      if (categoryNeedsSerial(_categoryId)) ...[
+                        const SizedBox(height: 16),
+                        TextField(
+                          controller: _serialController,
+                          autocorrect: false,
+                          keyboardType: _categoryId == 'mobiles'
+                              ? TextInputType.number
+                              : TextInputType.text,
+                          inputFormatters: _categoryId == 'mobiles'
+                              ? [
+                                  FilteringTextInputFormatter.digitsOnly,
+                                  LengthLimitingTextInputFormatter(15),
+                                ]
+                              : [LengthLimitingTextInputFormatter(30)],
+                          decoration: InputDecoration(
+                            labelText: serialFieldLabel(_categoryId),
+                            hintText: serialFieldHint(_categoryId),
+                            errorText: _serialError,
+                          ),
+                          onChanged: (value) {
+                            setState(() {
+                              _serialError = value.trim().isEmpty
+                                  ? null
+                                  : validateSerial(_categoryId, value);
+                            });
+                            _resetPublishUploads();
+                          },
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Icon(PhosphorIconsRegular.lock,
+                                size: 14,
+                                color: AppColors.textSecondary,),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                'Only the last 4 characters are shown to buyers. The full number stays private and helps us stop the same device being listed twice.',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 12),
                       TextField(
                         controller: _descriptionController,
@@ -1599,6 +2332,27 @@ static bool _isValidUpi(String upi) =>
                           ],
                         ),
                       ],
+                      if (_isNewSeller &&
+                          (_parsedPrice ?? 0) > 20000) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Icon(PhosphorIconsRegular.shieldCheck,
+                                size: 16,
+                                color: AppColors.primary,),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                'New seller review: our team reviews listings over ${formatINR(20000)} before they go live. Your listing will show as In review until then.',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                       SwitchListTile(
                         title: const Text('Negotiable'),
                         subtitle: const Text(
@@ -1631,6 +2385,25 @@ static bool _isValidUpi(String upi) =>
                       Text(
                         'Where should we collect the item once it sells?',
                         style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 12),
+                      PickupLocationSection(
+                        value: _pickupLocation,
+                        onChanged: (value) {
+                          setState(() {
+                            _pickupLocation = value;
+                            _error = null;
+                          });
+                          _resetPublishUploads();
+                          _saveDraft();
+                        },
+                        cityController: _addrCityController,
+                        stateController: _addrStateController,
+                        pinController: _addrPinController,
+                        onAddressEdited: () {
+                          _resetPublishUploads();
+                          _saveDraft();
+                        },
                       ),
                       const SizedBox(height: 12),
                       _buildSavedAddressPicker(),
@@ -1775,6 +2548,17 @@ static bool _isValidUpi(String upi) =>
                     negotiable: _negotiable,
                     description: _descriptionController.text.trim(),
                     photoCount: _pickedMedia.length,
+                    videoLabel: _processedVideo == null
+                        ? 'Not added'
+                        : '${_processedVideo!.durationSec} seconds',
+                    serialLabel: categoryNeedsSerial(_categoryId)
+                        ? maskSerial(_serialController.text)
+                        : null,
+                    locationLabel: _pickupLocation == null
+                        ? 'Not confirmed'
+                        : _pickupLocation!.verified
+                            ? 'GPS verified${_pickupLocation!.areaLabel != null ? ', ${_pickupLocation!.areaLabel}' : ''}'
+                            : 'Manual address',
                     addressLine:
                         '${_addrLine1Controller.text.trim()}, ${_addrCityController.text.trim()} ${_addrPinController.text.trim()}'
                             .trim(),
@@ -1854,6 +2638,9 @@ class _ReviewSummary extends StatelessWidget {
   final bool negotiable;
   final String description;
   final int photoCount;
+  final String videoLabel;
+  final String? serialLabel;
+  final String locationLabel;
   final String addressLine;
 
   const _ReviewSummary({
@@ -1864,6 +2651,9 @@ class _ReviewSummary extends StatelessWidget {
     required this.negotiable,
     required this.description,
     required this.photoCount,
+    required this.videoLabel,
+    required this.serialLabel,
+    required this.locationLabel,
     required this.addressLine,
   });
 
@@ -1916,6 +2706,8 @@ class _ReviewSummary extends StatelessWidget {
             children: [
               row('Photos', '$photoCount captured'),
               const Divider(height: 1),
+              row('Video', videoLabel),
+              const Divider(height: 1),
               row('Title', title),
               const Divider(height: 1),
               row('Category', categoryName),
@@ -1938,8 +2730,14 @@ class _ReviewSummary extends StatelessWidget {
                       : description,
                 ),
               ],
+              if (serialLabel != null) ...[
+                const Divider(height: 1),
+                row('Serial', serialLabel!),
+              ],
               const Divider(height: 1),
               row('Pickup', addressLine),
+              const Divider(height: 1),
+              row('Location', locationLabel),
             ],
           ),
         ),
@@ -1952,7 +2750,7 @@ class _ReviewSummary extends StatelessWidget {
             const SizedBox(width: 6),
             Expanded(
               child: Text(
-                'Your listing goes live the moment you publish. Our team reviews new listings after they go live and will notify you if anything needs attention.',
+                'Most listings go live as soon as you publish. If our safety checks flag anything, your listing goes to a quick team review first and we notify you.',
                 style: textTheme.bodySmall,
               ),
             ),
@@ -2000,7 +2798,7 @@ class _StepTransition extends StatelessWidget {
   }
 }
 
-/// "Listing is live" celebration shown after a successful publish.
+/// "Listing published" celebration shown after a successful publish.
 ///
 /// Auto-dismisses after the check draws itself; the screen pops the flow
 /// once it closes. Pure presentation, the listing is already live.
@@ -2030,7 +2828,7 @@ class _PublishedCelebrationState extends State<_PublishedCelebration> {
           const SuccessCheck(size: 96),
           const SizedBox(height: 20),
           Text(
-            'Your listing is live!',
+            'Listing published!',
             style: textTheme.titleLarge?.copyWith(
               fontWeight: FontWeight.w700,
             ),
@@ -2038,7 +2836,7 @@ class _PublishedCelebrationState extends State<_PublishedCelebration> {
           ),
           const SizedBox(height: 8),
           Text(
-            'Buyers can discover it right now. We\u2019ll notify you the moment an offer lands.',
+            'Most listings go live right away. If yours needs a quick review, it will show as In review in My Listings. We will notify you the moment an offer lands.',
             style: textTheme.bodyMedium?.copyWith(
               color: AppColors.textSecondary,
             ),

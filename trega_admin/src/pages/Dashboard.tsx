@@ -1,11 +1,58 @@
 import { Link } from 'react-router-dom';
-import { useDashboard } from '../lib/firestore';
+import { useAttentionCounts, useDashboard } from '../lib/firestore';
+import { FlagChip } from '../components/ReviewFlags';
 import StatCard from '../components/StatCard';
 import StatusBadge from '../components/StatusBadge';
 import { formatINR, timeAgo } from '../utils/format';
 
 export default function Dashboard() {
   const { stats, pending, orders, loading, error } = useDashboard();
+  const attention = useAttentionCounts();
+  const ac = attention.counts;
+
+  const attentionItems: Array<{
+    label: string;
+    count: number | undefined;
+    to: string;
+    tone: string;
+  }> = [
+    {
+      label: 'Flagged listings',
+      count: ac?.flaggedPending,
+      to: '/review',
+      tone: 'bg-red-100 text-red-800 ring-red-200',
+    },
+    {
+      label: 'Payment expiring',
+      count: ac?.paymentExpiring,
+      to: '/orders?attention=payment_expiring',
+      tone: 'bg-red-100 text-red-800 ring-red-200',
+    },
+    {
+      label: 'Shipment failed',
+      count: ac?.shipmentFailed,
+      to: '/orders?attention=shipment_failed',
+      tone: 'bg-red-100 text-red-800 ring-red-200',
+    },
+    {
+      label: 'Parcel overdue',
+      count: ac?.parcelOverdue,
+      to: '/orders?attention=parcel_overdue',
+      tone: 'bg-amber-100 text-amber-800 ring-amber-200',
+    },
+    {
+      label: 'Disputes open',
+      count: ac?.disputeOpen,
+      to: '/orders?attention=dispute_open',
+      tone: 'bg-orange-100 text-orange-800 ring-orange-200',
+    },
+    {
+      label: 'Settlement ready',
+      count: ac?.settlementReady,
+      to: '/orders?attention=settlement_ready',
+      tone: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
+    },
+  ];
 
   if (error) {
     return (
@@ -25,6 +72,61 @@ export default function Dashboard() {
       <div>
         <h1 className="text-2xl font-bold text-stone-900">Dashboard</h1>
         <p className="text-sm text-stone-500">Marketplace health at a glance</p>
+      </div>
+
+      <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-stone-900">
+            Needs attention{' '}
+            <span
+              className={`ml-1 inline-flex items-center rounded-full px-2.5 py-0.5 text-sm font-bold ring-1 ring-inset ${
+                ac && ac.total > 0
+                  ? 'bg-red-100 text-red-800 ring-red-200'
+                  : 'bg-emerald-100 text-emerald-800 ring-emerald-200'
+              }`}
+            >
+              {attention.loading || !ac ? '…' : ac.total}
+            </span>
+          </h2>
+          <button
+            onClick={attention.refresh}
+            className="text-sm font-medium text-trega-600 hover:underline"
+          >
+            Refresh
+          </button>
+        </div>
+        {attention.error ? (
+          <p className="mt-2 text-sm text-red-700">{attention.error}</p>
+        ) : ac && ac.total === 0 ? (
+          <p className="mt-2 text-sm text-stone-500">
+            All clear. No flagged listings or orders need action right now.
+          </p>
+        ) : (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {attentionItems
+              .filter((item) => (item.count ?? 0) > 0)
+              .map((item) => (
+                <Link
+                  key={item.label}
+                  to={item.to}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-semibold ring-1 ring-inset hover:opacity-80 ${item.tone}`}
+                >
+                  {item.label}
+                  <span className="rounded-full bg-white/70 px-1.5 py-0.5 text-xs font-bold">
+                    {item.count}
+                  </span>
+                </Link>
+              ))}
+            {attention.loading && (
+              <span className="text-sm text-stone-500">Counting…</span>
+            )}
+          </div>
+        )}
+        <p className="mt-2 text-xs text-stone-400">
+          Flagged listings waiting in review, plus orders with expiring
+          payments, failed shipments, overdue parcels, open disputes, or
+          settlements ready to pay. Tap a count to open the filtered view.
+        </p>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -103,6 +205,13 @@ export default function Dashboard() {
                       <div className="text-xs text-stone-500">
                         {l.seller.name} · {timeAgo(l.submittedAt || l.createdAt)}
                       </div>
+                      {l.reviewFlags && l.reviewFlags.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {l.reviewFlags.map((f) => (
+                            <FlagChip key={f} flag={f} />
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <div className="text-sm font-semibold text-trega-700">{formatINR(l.price)}</div>
                   </Link>

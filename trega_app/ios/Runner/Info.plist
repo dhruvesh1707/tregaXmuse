@@ -70,6 +70,8 @@
 		<string>Trega needs camera access so you can photograph the items you want to sell.</string>
 		<key>NSPhotoLibraryUsageDescription</key>
 		<string>Trega needs photo library access so you can choose a profile photo from your gallery.</string>
+		<key>NSLocationWhenInUseUsageDescription</key>
+		<string>Trega uses your location only when you tap Use my location, so the courier can find the exact pickup point for the item you are selling. Buyers never see your exact location.</string>
 		<key>CFBundleURLTypes</key>
 		<array>
 			<dict>

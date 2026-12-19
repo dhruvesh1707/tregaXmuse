@@ -11,7 +11,10 @@ import * as logger from "firebase-functions/logger";
  *   listings where `sellerId == uid` (+ their `private/details` doc),
  *   bids placed BY the user and bids placed ON the user's listings,
  *   orders where the user is buyer or seller,
- *   reviews written by or about the user,
+ *   reviews and ratings written by or about the user,
+ *   saved searches,
+ *   serialIndex entries claimed by the user's listings (frees the
+ *   serial for a future listing),
  *   reports filed by the user,
  *   `kycVerifications/{uid}`,
  *   `aadhaarIndex` docs claimed by the uid (frees the Aadhaar number so it
@@ -67,9 +70,15 @@ export async function deleteAccountHandler(
   await collect(db.collection("orders").where("buyerId", "==", uid));
   await collect(db.collection("orders").where("sellerId", "==", uid));
 
-  // 5. Reviews written by or about the user.
+  // 5. Reviews and ratings written by or about the user.
   await collect(db.collection("reviews").where("reviewerId", "==", uid));
   await collect(db.collection("reviews").where("revieweeId", "==", uid));
+  await collect(db.collection("ratings").where("raterUid", "==", uid));
+  await collect(db.collection("ratings").where("rateeUid", "==", uid));
+
+  // 5b. Saved searches and serial index claims.
+  await collect(db.collection("savedSearches").where("uid", "==", uid));
+  await collect(db.collection("serialIndex").where("sellerId", "==", uid));
 
   // 6. Reports filed by the user.
   await collect(db.collection("reports").where("reporterId", "==", uid));
@@ -77,6 +86,10 @@ export async function deleteAccountHandler(
   // 7. KYC record + Aadhaar fingerprint claims.
   docRefs.push(db.collection("kycVerifications").doc(uid));
   await collect(db.collection("aadhaarIndex").where("uid", "==", uid));
+
+  // bannedIdentities records are deliberately kept: a ban must
+  // survive account deletion, or deleting the account would launder
+  // the identity. They hold only one-way hashes, never raw numbers.
 
   // 8. The user doc itself, last among Firestore writes.
   docRefs.push(userRef);

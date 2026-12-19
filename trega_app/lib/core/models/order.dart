@@ -85,6 +85,43 @@ extension OrderStatusLabel on OrderStatus {
   }
 }
 
+/// One entry in an order's `statusHistory`: every status or payment
+/// transition the backend appends, oldest first. [by] is one of
+/// `system`, `buyer`, `seller`, `admin`, `courier`. Legacy orders
+/// have no history; the tracking screen falls back to the flat
+/// timestamp fields for those.
+class OrderStatusEntry {
+  final String status;
+  final DateTime? at;
+  final String by;
+  final String? note;
+
+  const OrderStatusEntry({
+    required this.status,
+    this.at,
+    this.by = 'system',
+    this.note,
+  });
+
+  factory OrderStatusEntry.fromMap(Map<String, dynamic> data) {
+    return OrderStatusEntry(
+      status: data['status']?.toString() ?? '',
+      at: data['at'] == null ? null : firestoreDate(data['at']),
+      by: data['by']?.toString() ?? 'system',
+      note: data['note']?.toString(),
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      'status': status,
+      'at': at?.toIso8601String(),
+      'by': by,
+      if (note != null) 'note': note,
+    };
+  }
+}
+
 class Order {
   final String id;
   final Listing listing;
@@ -132,6 +169,23 @@ class Order {
   /// support window. Null on orders delivered before delivery
   /// timestamps shipped.
   final DateTime? deliveredAt;
+
+  /// When the courier first marked the parcel delivered. The buyer
+  /// then confirms receipt; if they do not confirm within 48 hours,
+  /// [deliveredAt] is set to this time plus 48 hours and the support
+  /// window starts then. Null until the courier reports delivery.
+  final DateTime? courierDeliveredAt;
+
+  /// When the buyer confirmed receipt in the app. Null until then.
+  final DateTime? buyerConfirmedAt;
+
+  /// How delivery was proven: `buyer_confirmed` or
+  /// `courier_timeout`. Null until the support window starts.
+  final String? deliveryProof;
+
+  /// Full transition timeline, appended server-side on every status
+  /// or payment change. Empty on legacy orders.
+  final List<OrderStatusEntry> statusHistory;
   /// Delivery-report state: `open`, `resolved`, or null when no report
   /// was ever filed. Written only by the dispute callables.
   final String? disputeStatus;
@@ -173,6 +227,10 @@ class Order {
     this.bidId,
     this.paymentStatus,
     this.deliveredAt,
+    this.courierDeliveredAt,
+    this.buyerConfirmedAt,
+    this.deliveryProof,
+    this.statusHistory = const [],
     this.disputeStatus,
     this.settlementStatus,
     this.settlementReference,
@@ -192,6 +250,17 @@ class Order {
       trackingId: json['tracking_id'] as String?,
       pickupAddress: json['pickup_address'] as String?,
       deliveryAddress: json['delivery_address'] as String?,
+      courierDeliveredAt: json['courier_delivered_at'] == null
+          ? null
+          : DateTime.tryParse(json['courier_delivered_at'] as String),
+      buyerConfirmedAt: json['buyer_confirmed_at'] == null
+          ? null
+          : DateTime.tryParse(json['buyer_confirmed_at'] as String),
+      deliveryProof: json['delivery_proof'] as String?,
+      statusHistory: (json['status_history'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(OrderStatusEntry.fromMap)
+          .toList(),
       createdAt: DateTime.parse(json['created_at'] as String),
       updatedAt: DateTime.parse(json['updated_at'] as String),
     );
@@ -207,6 +276,10 @@ class Order {
       'tracking_id': trackingId,
       'pickup_address': pickupAddress,
       'delivery_address': deliveryAddress,
+      'courier_delivered_at': courierDeliveredAt?.toIso8601String(),
+      'buyer_confirmed_at': buyerConfirmedAt?.toIso8601String(),
+      'delivery_proof': deliveryProof,
+      'status_history': statusHistory.map((e) => e.toMap()).toList(),
       'created_at': createdAt.toIso8601String(),
       'updated_at': updatedAt.toIso8601String(),
     };
@@ -228,6 +301,24 @@ class Order {
 /// only); UI resolves the title/photo via the listing doc when needed,
 /// falling back to the purchase-time `listingTitle`/`listingPhotoUrl`
 /// snapshot when the listing is gone.
+/// Parses the raw `statusHistory` array defensively: entries that
+/// are not maps are skipped, and a missing or malformed value reads
+/// as an empty history (legacy orders).
+List<OrderStatusEntry> _statusHistoryFrom(dynamic value) {
+  if (value is! List) return const [];
+  final entries = <OrderStatusEntry>[];
+  for (final item in value) {
+    if (item is Map) {
+      entries.add(
+        OrderStatusEntry.fromMap(
+          item.map((k, v) => MapEntry(k.toString(), v)),
+        ),
+      );
+    }
+  }
+  return entries;
+}
+
 extension OrderFirestore on Order {
   static Order fromFirestore(Map<String, dynamic> data, String docId) {
     final listingId = data['listingId'] as String? ?? '';
@@ -270,6 +361,14 @@ extension OrderFirestore on Order {
       deliveredAt: data['deliveredAt'] == null
           ? null
           : firestoreDate(data['deliveredAt']),
+      courierDeliveredAt: data['courierDeliveredAt'] == null
+          ? null
+          : firestoreDate(data['courierDeliveredAt']),
+      buyerConfirmedAt: data['buyerConfirmedAt'] == null
+          ? null
+          : firestoreDate(data['buyerConfirmedAt']),
+      deliveryProof: data['deliveryProof'] as String?,
+      statusHistory: _statusHistoryFrom(data['statusHistory']),
       disputeStatus: data['disputeStatus'] as String?,
       settlementStatus: data['settlementStatus'] as String?,
       settlementReference: data['settlementReference'] as String?,

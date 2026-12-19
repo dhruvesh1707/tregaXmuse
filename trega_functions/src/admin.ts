@@ -2,6 +2,8 @@ import * as admin from "firebase-admin";
 import { HttpsError } from "firebase-functions/v2/https";
 import { assertDocId, assertText } from "./validate";
 import { queueNotification, NotificationType } from "./notify";
+import { phoneHashFor } from "./safety";
+import { appendStatusHistory } from "./orderHistory";
 
 /**
  * Admin-only operations for the Trega admin panel.
@@ -35,8 +37,7 @@ const STATUS_LINES: Record<string, string> = {
   picked_up: "The item was picked up from the seller.",
   in_transit: "Your order is in transit.",
   out_for_delivery: "Your order is out for delivery.",
-  delivered:
-    "Your order has been delivered. You have 72 hours to report a problem from the tracking screen.",
+  delivered: "Your order has been delivered.",
   cancelled: "Your order was cancelled.",
   returned: "The shipment is on its way back to the seller.",
 };
@@ -187,12 +188,17 @@ export async function updateOrderFulfillmentHandler(
   }
   const data = snap.data() ?? {};
   const statusChanged = status !== undefined && status !== data.status;
-  // First delivery stamps the clock the 72-hour support window runs on,
-  // and opens the settlement record. Both are set-once: a later status
-  // change must never restart the window or the payout.
+  // Delivery rule (see FIRESTORE_MODEL.md): a courier or admin
+  // delivery mark sets courierDeliveredAt and status delivered, and
+  // the buyer is asked to confirm. deliveredAt, the clock the 72-hour
+  // support window runs on, is set by the buyer confirm or by the
+  // 48-hour auto-confirm sweep, never here. Legacy orders whose
+  // deliveredAt was stamped at courier delivery keep that timestamp;
+  // the set-once settlement record opens on the first delivery mark.
+  const awaitingConfirm = status === "delivered" && !data.deliveredAt;
   if (status === "delivered") {
-    if (!data.deliveredAt) {
-      update.deliveredAt = admin.firestore.FieldValue.serverTimestamp();
+    if (!data.courierDeliveredAt) {
+      update.courierDeliveredAt = admin.firestore.FieldValue.serverTimestamp();
     }
     if (!data.settlementStatus) {
       update.settlementStatus = "pending";
@@ -210,9 +216,27 @@ export async function updateOrderFulfillmentHandler(
   }
   const batch = admin.firestore().batch();
   batch.update(ref, update);
+  if (statusChanged && status !== undefined) {
+    const historyEntry: {
+      status: string;
+      at: admin.firestore.Timestamp;
+      by: "admin";
+      note?: string;
+    } = {
+      status,
+      at: admin.firestore.Timestamp.now(),
+      by: "admin",
+    };
+    if (typeof update.trackingNote === "string" && update.trackingNote) {
+      historyEntry.note = update.trackingNote;
+    }
+    appendStatusHistory(batch, ref, historyEntry);
+  }
   // Manual updates used to be silent; both parties now hear about them
   // (the Shiprocket webhook writes directly, never through here, so
-  // nothing is notified twice).
+  // nothing is notified twice). A fresh delivery mark asks the buyer
+  // to confirm receipt instead of the generic update; the seller
+  // hears that delivery is waiting on that confirmation.
   if (statusChanged || trackingNote !== undefined) {
     const title = (data.listingTitle as string | undefined) || "the item";
     const line =
@@ -222,13 +246,28 @@ export async function updateOrderFulfillmentHandler(
       trackingNote !== undefined && update.trackingNote
         ? `${line} ${update.trackingNote as string}`
         : `${line} Order: “${title}”.`;
-    for (const uid of [data.buyerId as string, data.sellerId as string]) {
-      queueNotification(batch, uid, {
+    if (statusChanged && awaitingConfirm) {
+      queueNotification(batch, data.buyerId as string, {
+        type: NotificationType.deliveryConfirmNeeded,
+        data: { orderId },
+        title: "Confirm your delivery",
+        body: `"${title}" was marked delivered. Please confirm you received it from the tracking screen. If something is wrong, you can report a problem there.`,
+      });
+      queueNotification(batch, data.sellerId as string, {
         type: NotificationType.fulfillmentUpdate,
         data: { orderId },
         title: "Order update",
-        body,
+        body: `"${title}" was marked delivered. The buyer has been asked to confirm receipt.`,
       });
+    } else {
+      for (const uid of [data.buyerId as string, data.sellerId as string]) {
+        queueNotification(batch, uid, {
+          type: NotificationType.fulfillmentUpdate,
+          data: { orderId },
+          title: "Order update",
+          body,
+        });
+      }
     }
   }
   await batch.commit();
@@ -398,4 +437,199 @@ export async function sendCampaignHandler(
   });
 
   return { recipients: tokens.length, sent, failed };
+}
+
+/**
+ * Admin-only: ban a user. Sets users.banned, records the identity
+ * (phone hash plus Aadhaar fingerprint when KYC exists) in
+ * bannedIdentities so the same person cannot return on a fresh
+ * account, rejects their live and pending listings, and cancels
+ * their open bids both ways: bids they placed, and open bids on
+ * their listings (whose buyers are told the listing was removed).
+ * Accepted bids are left to the hourly expiry sweep, which cancels
+ * the unpaid order and frees the listing reservation; the listing
+ * itself is rejected here either way.
+ */
+export async function banUserHandler(
+  isAdmin: boolean,
+  adminUid: string,
+  input: { uid?: string; reason?: string }
+): Promise<{ banned: true; listingsRejected: number; bidsCancelled: number }> {
+  if (!isAdmin) {
+    throw new HttpsError("permission-denied", "Admin access required.");
+  }
+  const { uid } = input;
+  assertDocId(uid, "uid");
+  const reason = assertText(input.reason, "ban reason", 1, 500);
+
+  const db = admin.firestore();
+  const userRef = db.collection("users").doc(uid);
+  const userSnap = await userRef.get();
+  if (!userSnap.exists) throw new HttpsError("not-found", "User not found.");
+  const user = userSnap.data() ?? {};
+
+  let phone: string | undefined;
+  try {
+    phone = (await admin.auth().getUser(uid)).phoneNumber ?? undefined;
+  } catch {
+    phone = undefined;
+  }
+  phone = phone ?? (user.phone as string | undefined);
+  const phoneHash = phone ? phoneHashFor(phone) : null;
+  const kycSnap = await db.collection("kycVerifications").doc(uid).get();
+  const fingerprint =
+    (kycSnap.data()?.aadhaarFingerprint as string | undefined) ?? null;
+
+  const writes: Array<(batch: admin.firestore.WriteBatch) => void> = [];
+  writes.push((batch) =>
+    batch.update(userRef, {
+      banned: true,
+      bannedAt: admin.firestore.FieldValue.serverTimestamp(),
+      banReason: reason,
+    })
+  );
+  const identityRef = phoneHash
+    ? db.collection("bannedIdentities").doc(phoneHash)
+    : db.collection("bannedIdentities").doc(`uid_${uid}`);
+  writes.push((batch) =>
+    batch.set(
+      identityRef,
+      {
+        phoneHash,
+        aadhaarFingerprint: fingerprint,
+        uid,
+        reason,
+        bannedBy: adminUid,
+        bannedAt: admin.firestore.FieldValue.serverTimestamp(),
+        active: true,
+      },
+      { merge: true }
+    )
+  );
+  writes.push((batch) =>
+    queueNotification(batch, uid, {
+      type: NotificationType.listingFlagged,
+      title: "Your account is banned",
+      body: `Your Trega account has been banned: ${reason} Write to contact@trega.in if you believe this is a mistake.`,
+    })
+  );
+
+  let listingsRejected = 0;
+  const listingsSnap = await db
+    .collection("listings")
+    .where("sellerId", "==", uid)
+    .limit(200)
+    .get();
+  const rejectedTitles = new Map<string, string>();
+  for (const doc of listingsSnap.docs) {
+    const s = doc.data().status;
+    if (s !== "live" && s !== "pending") continue;
+    listingsRejected++;
+    rejectedTitles.set(
+      doc.id,
+      (doc.data().title as string | undefined) ?? "the item"
+    );
+    const ref = doc.ref;
+    writes.push((batch) =>
+      batch.update(ref, {
+        status: "rejected",
+        rejectionReason: "Account banned.",
+      })
+    );
+  }
+
+  let bidsCancelled = 0;
+  const cancelBid = (
+    ref: admin.firestore.DocumentReference,
+    notifyBuyerId: string | null,
+    listingTitle: string
+  ): void => {
+    bidsCancelled++;
+    writes.push((batch) => batch.update(ref, { status: "rejected" }));
+    if (notifyBuyerId) {
+      writes.push((batch) =>
+        queueNotification(batch, notifyBuyerId, {
+          type: NotificationType.bidRejected,
+          title: "Listing removed",
+          body: `"${listingTitle}" was removed by the Trega team, so your offer was cancelled.`,
+        })
+      );
+    }
+  };
+  // Open bids placed by the banned user.
+  const placedSnap = await db
+    .collection("bids")
+    .where("buyerId", "==", uid)
+    .limit(200)
+    .get();
+  for (const doc of placedSnap.docs) {
+    if (doc.data().status !== "open") continue;
+    cancelBid(doc.ref, null, "");
+  }
+  // Open bids on the banned seller's listings.
+  const receivedSnap = await db
+    .collection("bids")
+    .where("sellerId", "==", uid)
+    .limit(200)
+    .get();
+  for (const doc of receivedSnap.docs) {
+    const b = doc.data();
+    if (b.status !== "open") continue;
+    cancelBid(
+      doc.ref,
+      b.buyerId as string,
+      rejectedTitles.get(b.listingId as string) ?? "the item"
+    );
+  }
+
+  for (let i = 0; i < writes.length; i += 400) {
+    const batch = db.batch();
+    for (const w of writes.slice(i, i + 400)) w(batch);
+    await batch.commit();
+  }
+  return { banned: true as const, listingsRejected, bidsCancelled };
+}
+
+/**
+ * Admin-only: lift a ban. Clears users.banned and deactivates every
+ * bannedIdentities record for the user, so the phone and Aadhaar can
+ * verify again. Rejected listings stay rejected; the seller
+ * republishes what they still want to sell.
+ */
+export async function unbanUserHandler(
+  isAdmin: boolean,
+  adminUid: string,
+  input: { uid?: string }
+): Promise<{ banned: false }> {
+  if (!isAdmin) {
+    throw new HttpsError("permission-denied", "Admin access required.");
+  }
+  const { uid } = input;
+  assertDocId(uid, "uid");
+
+  const db = admin.firestore();
+  const userRef = db.collection("users").doc(uid);
+  const userSnap = await userRef.get();
+  if (!userSnap.exists) throw new HttpsError("not-found", "User not found.");
+
+  const identities = await db
+    .collection("bannedIdentities")
+    .where("uid", "==", uid)
+    .limit(20)
+    .get();
+  const batch = db.batch();
+  batch.update(userRef, {
+    banned: false,
+    unbannedAt: admin.firestore.FieldValue.serverTimestamp(),
+    unbannedBy: adminUid,
+  });
+  for (const doc of identities.docs) {
+    batch.update(doc.ref, {
+      active: false,
+      unbannedAt: admin.firestore.FieldValue.serverTimestamp(),
+      unbannedBy: adminUid,
+    });
+  }
+  await batch.commit();
+  return { banned: false as const };
 }

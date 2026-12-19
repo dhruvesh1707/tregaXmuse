@@ -4,6 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useListing, useCategories, approveListing, rejectListing, deleteListing } from '../lib/firestore';
 import type { MediaItem } from '../api/types';
 import ImageGallery from '../components/ImageGallery';
+import ReviewFlags, { LocationBadge, SellerStatsLine } from '../components/ReviewFlags';
 import StatusBadge from '../components/StatusBadge';
 import Modal from '../components/Modal';
 import { formatINR, formatDateTime, conditionLabel } from '../utils/format';
@@ -66,7 +67,9 @@ export default function ListingDetail({ backTo }: { backTo: string }) {
 
   const media: MediaItem[] = [
     ...listing.photos.map((url) => ({ url, type: 'image' as const })),
-    ...(listing.videoUrl ? [{ url: listing.videoUrl, type: 'video' as const }] : []),
+    ...(listing.videoUrl
+      ? [{ url: listing.videoUrl, type: 'video' as const, poster: listing.videoPosterUrl }]
+      : []),
   ];
 
   return (
@@ -87,7 +90,17 @@ export default function ListingDetail({ backTo }: { backTo: string }) {
             <StatusBadge value={listing.status} />
           </div>
 
-          <div className="text-2xl font-bold text-trega-700">{formatINR(listing.price)}</div>
+          <div className="text-2xl font-bold text-trega-700">
+            {formatINR(listing.price)}
+            {listing.previousPrice != null && listing.previousPrice > listing.price && (
+              <span className="ml-2 align-middle text-sm font-medium text-stone-500">
+                was {formatINR(listing.previousPrice)}
+                {listing.priceUpdatedAt
+                  ? `, dropped ${formatDateTime(listing.priceUpdatedAt)}`
+                  : ''}
+              </span>
+            )}
+          </div>
 
           <dl className="grid grid-cols-2 gap-3 rounded-xl border border-stone-200 bg-white p-4 text-sm">
             <div>
@@ -106,7 +119,47 @@ export default function ListingDetail({ backTo }: { backTo: string }) {
               <dt className="text-xs text-stone-500">Views</dt>
               <dd className="font-medium">{listing.viewCount}</dd>
             </div>
+            <div>
+              <dt className="text-xs text-stone-500">Serial (masked)</dt>
+              <dd className="font-medium">
+                {listing.serialMasked ? (
+                  <span className="font-mono">{listing.serialMasked}</span>
+                ) : (
+                  'Not provided'
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-stone-500">Pickup location</dt>
+              <dd className="flex flex-wrap items-center gap-1.5">
+                <LocationBadge listing={listing} />
+                {listing.city && <span className="font-medium">{listing.city}</span>}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-stone-500">Photo hashes</dt>
+              <dd className="font-medium">
+                {listing.photoHashes
+                  ? `${listing.photoHashes.length} of ${listing.photos.length} photos hashed`
+                  : 'None recorded (legacy listing)'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-stone-500">Video</dt>
+              <dd className="font-medium">
+                {listing.videoUrl
+                  ? typeof listing.videoDurationSec === 'number'
+                    ? `${listing.videoDurationSec}s, in the gallery`
+                    : 'In the gallery'
+                  : 'No video'}
+              </dd>
+            </div>
           </dl>
+
+          <div className="rounded-xl border border-stone-200 bg-white p-4">
+            <h2 className="mb-2 text-sm font-bold text-stone-900">Automated checks</h2>
+            <ReviewFlags listing={listing} />
+          </div>
 
           <div className="rounded-xl border border-stone-200 bg-white p-4">
             <h2 className="mb-1 text-sm font-bold text-stone-900">Description</h2>
@@ -124,9 +177,23 @@ export default function ListingDetail({ backTo }: { backTo: string }) {
                 )}
               </div>
               <div className="flex-1">
-                <div className="text-sm font-medium">{listing.seller.name}</div>
+                <div className="text-sm font-medium">
+                  {listing.seller.name}
+                  {listing.seller.banned && (
+                    <span className="ml-1.5 inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-800 ring-1 ring-inset ring-red-200">
+                      Banned
+                    </span>
+                  )}
+                </div>
                 <div className="text-xs text-stone-500">
                   {listing.seller.phone ?? ''} {listing.seller.verifiedSeller ? '· ✓ Verified seller' : ''}
+                </div>
+                <div className="text-xs text-stone-500">
+                  <SellerStatsLine
+                    ratingAvg={listing.seller.ratingAvg}
+                    ratingCount={listing.seller.ratingCount}
+                    completedSales={listing.seller.completedSales}
+                  />
                 </div>
               </div>
               <StatusBadge value={listing.seller.kycStatus} />

@@ -1,4 +1,4 @@
-import 'package:cached_network_image/cached_network_image.dart';
+import 'trega_network_image.dart';
 import 'package:flutter/material.dart';
 
 /// Full-screen photo viewer, WhatsApp-style: tap a profile picture (or any
@@ -19,7 +19,7 @@ Future<void> showFullScreenPhoto(BuildContext context, String imageUrl) {
               minScale: 1.0,
               maxScale: 4.0,
               child: Center(
-                child: CachedNetworkImage(
+                child: TregaNetworkImage(
                   imageUrl: imageUrl,
                   fit: BoxFit.contain,
                   placeholder: (_, __) => const Center(

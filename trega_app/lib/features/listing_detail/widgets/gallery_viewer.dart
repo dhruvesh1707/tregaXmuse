@@ -5,22 +5,42 @@ import 'package:photo_view/photo_view_gallery.dart';
 import 'package:smooth_page_indicator/smooth_page_indicator.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../core/widgets/trega_network_image.dart';
+import 'listing_video_card.dart';
 
-/// Full-screen photo viewer for listing galleries: pinch-to-zoom,
-/// swipe between photos, animated page indicator.
+/// Full-screen media viewer for listing galleries: pinch-to-zoom
+/// photos, swipe between them, animated page indicator, and the
+/// listing video as the first slide when one exists.
 ///
-/// Opened by tapping any photo on the listing detail screen with a soft
-/// fade, no Hero involved (the feed→detail Hero already owns the shared
-/// photo tag while both routes are alive).
+/// Opened by tapping any photo (or the video badge) on the listing
+/// detail screen with a soft fade, no Hero involved (the
+/// feed-to-detail Hero already owns the shared photo tag while
+/// both routes are alive).
+///
+/// Page indices count the video slide: with a video, page 0 is the
+/// video and photo i sits at page i + 1. Callers pass
+/// [initialIndex] in the same page space.
 class GalleryViewer extends StatefulWidget {
   final List<String> imageUrls;
   final int initialIndex;
+
+  /// Listing video, shown as the first slide when present.
+  final String? videoUrl;
+  final String? videoPosterUrl;
+  final int? videoDurationSec;
 
   const GalleryViewer({
     super.key,
     required this.imageUrls,
     this.initialIndex = 0,
+    this.videoUrl,
+    this.videoPosterUrl,
+    this.videoDurationSec,
   });
+
+  bool get hasVideo => videoUrl != null && videoUrl!.isNotEmpty;
+
+  int get pageCount => imageUrls.length + (hasVideo ? 1 : 0);
 
   @override
   State<GalleryViewer> createState() => _GalleryViewerState();
@@ -33,8 +53,9 @@ class _GalleryViewerState extends State<GalleryViewer> {
   @override
   void initState() {
     super.initState();
-    _index = widget.initialIndex;
-    _controller = PageController(initialPage: widget.initialIndex);
+    final maxIndex = widget.pageCount == 0 ? 0 : widget.pageCount - 1;
+    _index = widget.initialIndex.clamp(0, maxIndex);
+    _controller = PageController(initialPage: _index);
   }
 
   @override
@@ -43,64 +64,112 @@ class _GalleryViewerState extends State<GalleryViewer> {
     super.dispose();
   }
 
+  PhotoViewGalleryPageOptions _pageOptions(BuildContext context, int i) {
+    if (widget.hasVideo && i == 0) {
+      final width = MediaQuery.of(context).size.width;
+      return PhotoViewGalleryPageOptions.customChild(
+        // The video keeps its own tap handling (play, pause, scrub),
+        // so gallery zoom gestures stay off this slide.
+        disableGestures: true,
+        childSize: Size(width, width * 9 / 16),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: ListingVideoCard(
+            videoUrl: widget.videoUrl!,
+            posterUrl: widget.videoPosterUrl,
+            fallbackImageUrl:
+                widget.imageUrls.isEmpty ? null : widget.imageUrls.first,
+            durationSec: widget.videoDurationSec,
+          ),
+        ),
+      );
+    }
+    final photoIndex = widget.hasVideo ? i - 1 : i;
+    return PhotoViewGalleryPageOptions(
+      // Reuses the feed's image cache, no re-download.
+      imageProvider:
+          CachedNetworkImageProvider(widget.imageUrls[photoIndex]),
+      // If the disk-cache path fails, fall back to a plain network
+      // image so the photo still shows, and log the failure. Zoom is
+      // lost only in that fallback case.
+      errorBuilder: (context, error, stackTrace) {
+        logPhotoLoadError(error, stackTrace);
+        return Image.network(
+          widget.imageUrls[photoIndex],
+          fit: BoxFit.contain,
+          errorBuilder: (context, error, stackTrace) {
+            logPhotoLoadError(error, stackTrace);
+            return const Center(
+              child: Icon(
+                Icons.broken_image_outlined,
+                color: Colors.white54,
+                size: 64,
+              ),
+            );
+          },
+        );
+      },
+      minScale: PhotoViewComputedScale.contained,
+      maxScale: PhotoViewComputedScale.covered * 3.0,
+      initialScale: PhotoViewComputedScale.contained,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final count = widget.pageCount;
     return Scaffold(
-      backgroundColor: AppColors.espresso,
+      backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         iconTheme: const IconThemeData(color: Colors.white),
         title: Text(
-          '${_index + 1} / ${widget.imageUrls.length}',
+          count == 0 ? '' : '${_index + 1} / $count',
           style: const TextStyle(color: Colors.white, fontSize: 14),
         ),
         centerTitle: true,
       ),
-      body: Stack(
-        children: [
-          PhotoViewGallery.builder(
-            itemCount: widget.imageUrls.length,
-            builder: (context, i) => PhotoViewGalleryPageOptions(
-              // Reuses the feed's image cache, no re-download.
-              imageProvider:
-                  CachedNetworkImageProvider(widget.imageUrls[i]),
-              minScale: PhotoViewComputedScale.contained,
-              maxScale: PhotoViewComputedScale.covered * 3.0,
-              initialScale: PhotoViewComputedScale.contained,
-            ),
-            pageController: _controller,
-            onPageChanged: (i) => setState(() => _index = i),
-            backgroundDecoration:
-                const BoxDecoration(color: AppColors.espresso),
-          ),
-          Positioned(
-            bottom: 36,
-            left: 0,
-            right: 0,
-            // Row, not Center: Center expands to the Stack's full height
-            // and would float the dots mid-screen.
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+      body: count == 0
+          ? const SizedBox.shrink()
+          : Stack(
               children: [
-                AnimatedSmoothIndicator(
-                  activeIndex: _index,
-                  count: widget.imageUrls.length,
-                  effect: ExpandingDotsEffect(
-                    dotWidth: 6,
-                    dotHeight: 6,
-                    spacing: 6,
-                    expansionFactor: 2.4,
-                    activeDotColor: AppColors.accent,
-                    dotColor: AppColors.onEspressoSecondary,
-                  ),
+                PhotoViewGallery.builder(
+                  itemCount: count,
+                  builder: _pageOptions,
+                  pageController: _controller,
+                  onPageChanged: (i) => setState(() => _index = i),
+                  backgroundDecoration:
+                      const BoxDecoration(color: AppColors.espresso),
                 ),
+                if (count > 1)
+                  Positioned(
+                    bottom: 36,
+                    left: 0,
+                    right: 0,
+                    // Row, not Center: Center expands to the Stack's full
+                    // height here and would float the dots mid-screen.
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        AnimatedSmoothIndicator(
+                          activeIndex: _index,
+                          count: count,
+                          effect: ExpandingDotsEffect(
+                            dotWidth: 6,
+                            dotHeight: 6,
+                            spacing: 6,
+                            expansionFactor: 2.4,
+                            activeDotColor: AppColors.accent,
+                            dotColor: AppColors.onEspressoSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             ),
-          ),
-        ],
-      ),
     );
   }
 }

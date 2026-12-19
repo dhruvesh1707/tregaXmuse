@@ -5,6 +5,10 @@ import * as logger from "firebase-functions/logger";
 import { assertDocId, assertPhone } from "./validate";
 import { queueNotification, NotificationType } from "./notify";
 import {
+  initialStatusHistory,
+  statusHistoryUpdate,
+} from "./orderHistory";
+import {
   CASHFREE_API_VERSION,
   CASHFREE_APP_ID,
   CASHFREE_ENV,
@@ -71,7 +75,9 @@ const normCity = (s?: string) => (s ?? "").trim().toLowerCase();
 async function assertExpressEligible(
   db: admin.firestore.Firestore,
   listingRef: admin.firestore.DocumentReference,
-  buyerCity?: string
+  buyerCity?: string,
+  buyerLat?: unknown,
+  buyerLng?: unknown
 ): Promise<void> {
   const fail = () =>
     new HttpsError(
@@ -85,10 +91,49 @@ async function assertExpressEligible(
     ? (cfg.expressCities as string[]).map(normCity)
     : EXPRESS_CITIES_FALLBACK;
   const listingSnap = await listingRef.get();
-  const listingCity = normCity(listingSnap.data()?.city as string | undefined);
+  const listingData = listingSnap.data();
+  const listingCity = normCity(listingData?.city as string | undefined);
   const buyer = normCity(buyerCity);
   if (!listingCity || !buyer || !cities.includes(listingCity)) throw fail();
-  if (listingCity !== buyer) throw fail();
+  if (listingCity === buyer) return;
+  // Distance path: when the buyer shared a location and the listing
+  // carries pickup coordinates, same-city is not required; the
+  // 50 km hyperlocal radius decides. Coordinates on the listing are
+  // rounded to about a 1 km grid, fine for a 50 km gate. The exact
+  // seller point stays in the private doc and is never needed here.
+  const lat = typeof buyerLat === "number" ? buyerLat : NaN;
+  const lng = typeof buyerLng === "number" ? buyerLng : NaN;
+  const pLat = listingData?.pickupLatApprox as number | undefined;
+  const pLng = listingData?.pickupLngApprox as number | undefined;
+  if (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    typeof pLat === "number" &&
+    typeof pLng === "number" &&
+    haversineKm(lat, lng, pLat, pLng) <= 50
+  ) {
+    return;
+  }
+  throw fail();
+}
+
+/** Great-circle distance in kilometres. */
+function haversineKm(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLng = (lng2 - lng1) * rad;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * rad) *
+      Math.cos(lat2 * rad) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 // ── Fee engine ──────────────────────────────────────────────────────────
@@ -282,6 +327,8 @@ export async function createCashfreeOrderHandler(
     customerPhone?: string;
     deliveryAddress?: Record<string, string>;
     deliveryType?: string;
+  buyerLat?: number;
+  buyerLng?: number;
   }
 ): Promise<{
   paymentSessionId: string;
@@ -350,7 +397,7 @@ export async function createCashfreeOrderHandler(
   // missing/invalid value) falls back to `standard`.
   let deliveryType: "standard" | "express" = "standard";
   if (input.deliveryType === "express") {
-    await assertExpressEligible(db, listingRef, deliveryAddress?.city);
+    await assertExpressEligible(db, listingRef, deliveryAddress?.city, input.buyerLat, input.buyerLng);
     deliveryType = "express";
   }
 
@@ -421,13 +468,28 @@ export async function createCashfreeOrderHandler(
   const orderId = orderRef.id;
   const cfOrderIdStr = `trega_${orderId}`;
   if (existing) {
-    await orderRef.update({
+    // A retry after FAILED or USER_DROPPED is a paymentStatus
+    // transition back to PENDING; record it so the timeline can show
+    // the failed attempt and the retry as separate moments.
+    const prevPaymentStatus = existing.data().paymentStatus as
+      | string
+      | undefined;
+    const retryBatch = db.batch();
+    retryBatch.update(orderRef, {
       fees: { ...fees },
       buyerTotal: fees.buyerTotal,
       ...(deliveryAddress ? { deliveryAddress } : {}),
       deliveryType,
       paymentStatus: "PENDING" satisfies PaymentStatus,
+      ...(prevPaymentStatus && prevPaymentStatus !== "PENDING"
+        ? statusHistoryUpdate({
+            status: "payment_pending",
+            by: "buyer",
+            note: "Checkout restarted after an earlier payment attempt.",
+          })
+        : {}),
     });
+    await retryBatch.commit();
   } else {
     await orderRef.set({
       listingId: listingRef.id,
@@ -444,6 +506,12 @@ export async function createCashfreeOrderHandler(
       deliveryType,
       paymentStatus: "PENDING" satisfies PaymentStatus,
       status: "placed" satisfies OrderStatus,
+      // Legacy path: this order is created at checkout, not at
+      // acceptance, so its history starts here.
+      statusHistory: initialStatusHistory([
+        { status: "placed", by: "system", note: "Order created at checkout." },
+        { status: "payment_pending", by: "buyer" },
+      ]),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
   }
@@ -588,9 +656,26 @@ export async function handleCashfreeWebhook(
   if (paymentStatus === "SUCCESS") {
     await applyPaymentSuccess(orderRef, order);
   } else if (paymentStatus === "FAILED" || paymentStatus === "USER_DROPPED") {
-    await orderRef.update({
-      paymentStatus: paymentStatus as PaymentStatus,
-    });
+    // Only record a real transition: Cashfree may repeat a webhook,
+    // and a repeat must not append a duplicate history entry.
+    if (order.paymentStatus !== paymentStatus) {
+      const failBatch = db.batch();
+      failBatch.update(orderRef, {
+        paymentStatus: paymentStatus as PaymentStatus,
+        ...statusHistoryUpdate({
+          status:
+            paymentStatus === "FAILED"
+              ? "payment_failed"
+              : "payment_user_dropped",
+          by: "system",
+          note:
+            paymentStatus === "FAILED"
+              ? "The payment did not go through."
+              : "The buyer left the payment sheet before paying.",
+        }),
+      });
+      await failBatch.commit();
+    }
   }
   return { ok: true };
 }
@@ -620,11 +705,18 @@ async function applyPaymentSuccess(
   // the payment for a manual refund, but apply no sale side effects:
   // no listing sold, no bid rejection, no sold notifications.
   if (fresh.data()?.status === "cancelled") {
-    await orderRef.update({
+    const lateBatch = admin.firestore().batch();
+    lateBatch.update(orderRef, {
       paymentStatus: "SUCCESS" satisfies PaymentStatus,
       paidAt: admin.firestore.FieldValue.serverTimestamp(),
       latePaymentAfterCancel: true,
+      ...statusHistoryUpdate({
+        status: "payment_success",
+        by: "system",
+        note: "Payment arrived after cancellation. A manual refund is needed.",
+      }),
     });
+    await lateBatch.commit();
     logger.error(
       "applyPaymentSuccess: payment received for a cancelled order, manual refund needed",
       { orderId: orderRef.id, listingId: order.listingId, buyerId: order.buyerId }
@@ -637,6 +729,11 @@ async function applyPaymentSuccess(
   batch.update(orderRef, {
     paymentStatus: "SUCCESS" satisfies PaymentStatus,
     paidAt: admin.firestore.FieldValue.serverTimestamp(),
+    ...statusHistoryUpdate({
+      status: "payment_success",
+      by: "system",
+      note: "Payment received.",
+    }),
   });
   batch.update(db.collection("listings").doc(order.listingId as string), {
     status: "sold",
@@ -756,9 +853,16 @@ export async function verifyPaymentHandler(
     return { paymentStatus: "SUCCESS", orderId };
   }
   if (cf.order_status === "EXPIRED") {
-    await orderRef.update({
+    const expiredBatch = db.batch();
+    expiredBatch.update(orderRef, {
       paymentStatus: "FAILED" satisfies PaymentStatus,
+      ...statusHistoryUpdate({
+        status: "payment_failed",
+        by: "system",
+        note: "The payment session expired before payment completed.",
+      }),
     });
+    await expiredBatch.commit();
     return { paymentStatus: "FAILED", orderId };
   }
   // ACTIVE or anything else: the payment hasn't completed. Don't guess,

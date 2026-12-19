@@ -1,6 +1,33 @@
+import 'dart:math' as math;
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../firebase/firebase_providers.dart';
+
+/// Straight-line distance in kilometres between two coordinates
+/// (haversine), for the Express range check below. Private on
+/// purpose: the buyer-facing distance helpers
+/// (`distanceKmBetween`, `distanceBucketLabel`) live with the
+/// listing-detail distance widget, and two top-level definitions
+/// would clash in screens that import both files.
+double _haversineKm(
+  double lat1,
+  double lng1,
+  double lat2,
+  double lng2,
+) {
+  const earthRadiusKm = 6371.0;
+  double toRad(double degrees) => degrees * math.pi / 180;
+  final dLat = toRad(lat2 - lat1);
+  final dLng = toRad(lng2 - lng1);
+  final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+      math.cos(toRad(lat1)) *
+          math.cos(toRad(lat2)) *
+          math.sin(dLng / 2) *
+          math.sin(dLng / 2);
+  final c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+  return earthRadiusKm * c;
+}
 
 /// Trega Express, next-day delivery within the same city.
 ///
@@ -71,6 +98,38 @@ class ExpressDeliveryConfig {
   }) =>
       isCityEligible(listingCity) &&
       normalizeCity(listingCity) == normalizeCity(buyerCity);
+
+  /// Distance-based eligibility, used when both ends have
+  /// coordinates: the listing's rounded pickup point and the
+  /// buyer's current location (only when the buyer granted it).
+  ///
+  /// Rules, in order:
+  /// - The listing city must still be Express-served.
+  /// - When both coordinate pairs are present, the straight-line
+  ///   distance decides: 50 km or less is eligible. This covers
+  ///   same-city orders and near-border ones the city-name match
+  ///   used to miss.
+  /// - When either pair is missing, fall back to the city match,
+  ///   so checkout behaviour is unchanged for listings and buyers
+  ///   without coordinates.
+  bool isOrderEligibleByDistance({
+    required String listingCity,
+    required String buyerCity,
+    double? listingLat,
+    double? listingLng,
+    double? buyerLat,
+    double? buyerLng,
+  }) {
+    if (!isCityEligible(listingCity)) return false;
+    if (listingLat != null &&
+        listingLng != null &&
+        buyerLat != null &&
+        buyerLng != null) {
+      final km = _haversineKm(listingLat, listingLng, buyerLat, buyerLng);
+      return km <= 50;
+    }
+    return normalizeCity(listingCity) == normalizeCity(buyerCity);
+  }
 
   /// Days until delivery for an order placed at [now]: 1 when placed before
   /// today's cutoff, 2 after it.

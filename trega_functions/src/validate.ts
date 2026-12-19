@@ -20,7 +20,7 @@ export function assertDocId(id: unknown, name: string): asserts id is string {
   }
 }
 
-/** Digits with optional leading `+`, 8–15 digits (E.164 range). */
+/** Digits with optional leading `+`, 8-15 digits (E.164 range). */
 const PHONE_RE = /^\+?[1-9]\d{7,14}$/;
 export function assertPhone(phone: unknown, name = "phone number"): string {
   const p = typeof phone === "string" ? phone.replace(/[\s-]/g, "") : "";
@@ -47,6 +47,28 @@ export function assertText(
       min <= 1
         ? `${name} must be under ${max} characters.`
         : `${name} must be between ${min} and ${max} characters.`
+    );
+  }
+  return t;
+}
+
+/** Optional trimmed string: absent, null and blank all become null;
+ * anything present must be a string within the cap. */
+export function assertOptionalText(
+  v: unknown,
+  name: string,
+  max: number
+): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string") {
+    throw new HttpsError("invalid-argument", `Invalid ${name}.`);
+  }
+  const t = v.trim();
+  if (t === "") return null;
+  if (t.length > max) {
+    throw new HttpsError(
+      "invalid-argument",
+      `${name} must be under ${max} characters.`
     );
   }
   return t;

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
@@ -7,6 +9,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/network/connectivity_service.dart';
+import '../../../core/widgets/error_state.dart';
+import '../../../core/widgets/motion.dart';
+import '../../../core/widgets/offline_saved_banner.dart';
 import '../../../core/firebase/functions_service.dart';
 import '../../../core/models/order.dart';
 import '../../../core/theme/app_colors.dart';
@@ -19,6 +25,24 @@ import '../../../core/widgets/trega_button.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_toast.dart';
 import '../../home/providers/listing_providers.dart';
+
+DateTime? _rawDate(dynamic value) {
+  if (value is Timestamp) return value.toDate();
+  if (value is DateTime) return value;
+  if (value is String) return DateTime.tryParse(value);
+  if (value is int) return DateTime.fromMillisecondsSinceEpoch(value);
+  return null;
+}
+
+/// Short time-left text for the support deadline.
+String _timeLeftText(DateTime deadline, DateTime now) {
+  final diff = deadline.difference(now);
+  if (diff.isNegative) return 'ended';
+  if (diff.inDays > 0) return '${diff.inDays}d ${diff.inHours % 24}h';
+  if (diff.inHours > 0) return '${diff.inHours}h ${diff.inMinutes % 60}m';
+  if (diff.inMinutes > 0) return '${diff.inMinutes}m';
+  return 'under a minute';
+}
 
 /// Espresso header zone: the solid espresso gradient behind a plain
 /// [AppBar], so the automatic back button and title keep working
@@ -86,21 +110,27 @@ class _DisputeScreenState extends ConsumerState<DisputeScreen> {
     if (id == null) {
       return TregaScaffold(
         appBar: const _EspressoHeader(title: Text('Report a problem')),
-        body: const Center(child: Text('Order not found.')),
+        body: TregaErrorState(
+          title: 'Order not found',
+          subtitle:
+              'This report link is missing its order number. Go back to tracking and try again.',
+          retryLabel: 'Go back',
+          onRetry: () => Navigator.of(context).pop(),
+        ),
       );
     }
-    final orderAsync = ref.watch(firestoreServiceProvider).watchOrder(id);
-    return StreamBuilder<Order?>(
+    // Raw document stream: the support window math needs
+    // courierDeliveredAt alongside deliveredAt. Firestore persistence
+    // serves the cached document offline.
+    final stream = ref
+        .watch(firestoreProvider)
+        .collection('orders')
+        .doc(id)
+        .snapshots();
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       key: ValueKey(_nonce),
-      stream: orderAsync,
+      stream: stream,
       builder: (context, snap) {
-        if (snap.connectionState == ConnectionState.waiting) {
-          return TregaScaffold(
-            appBar: const _EspressoHeader(title: Text('Report a problem')),
-            body: const Center(child: CircularProgressIndicator()),
-          );
-        }
-        final order = snap.data;
         if (snap.hasError) {
           return TregaScaffold(
             appBar: const _EspressoHeader(title: Text('Report a problem')),
@@ -111,24 +141,70 @@ class _DisputeScreenState extends ConsumerState<DisputeScreen> {
             ),
           );
         }
-        if (order == null) {
+        if (snap.connectionState == ConnectionState.waiting &&
+            !snap.hasData) {
+          return const TregaScaffold(
+            appBar: _EspressoHeader(title: Text('Report a problem')),
+            body: _DisputeSkeleton(),
+          );
+        }
+        final data = snap.data?.data();
+        if (data == null) {
           return TregaScaffold(
             appBar: const _EspressoHeader(title: Text('Report a problem')),
-            body: const Center(
-              child: Text('Couldn\'t load this order. Check your connection.'),
+            body: TregaErrorState(
+              title: 'Order not found',
+              subtitle:
+                  'This order could not be found. Go back to tracking and try again.',
+              retryLabel: 'Try again',
+              onRetry: () => setState(() => _nonce++),
             ),
           );
         }
-        return _DisputeForm(order: order);
+        final order = OrderFirestore.fromFirestore(data, id);
+        return _DisputeForm(order: order, data: data);
       },
+    );
+  }
+}
+
+/// Skeleton of the report form while the order loads.
+class _DisputeSkeleton extends StatelessWidget {
+  const _DisputeSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        const OfflineSavedBanner(
+          message: 'You are offline, showing saved order details',
+        ),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: const [
+              ShimmerBox(width: double.infinity, height: 90),
+              SizedBox(height: 16),
+              ShimmerBox(width: 180, height: 18),
+              SizedBox(height: 12),
+              ShimmerBox(width: double.infinity, height: 52),
+              SizedBox(height: 8),
+              ShimmerBox(width: double.infinity, height: 52),
+              SizedBox(height: 16),
+              ShimmerBox(width: double.infinity, height: 120),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
 
 class _DisputeForm extends ConsumerStatefulWidget {
   final Order order;
+  final Map<String, dynamic> data;
 
-  const _DisputeForm({required this.order});
+  const _DisputeForm({required this.order, required this.data});
 
   @override
   ConsumerState<_DisputeForm> createState() => _DisputeFormState();
@@ -149,26 +225,53 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
   final _photos = <XFile>[];
   bool _submitting = false;
   String? _error;
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    // The support countdown stays honest while the form is open.
+    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
 
   @override
   void dispose() {
+    _ticker?.cancel();
     _descriptionController.dispose();
     super.dispose();
   }
 
-  /// The window runs 72 hours from delivery. The tracking screen gates
-  /// the entry point, but this screen re-checks: it can be reached
-  /// from a stale state, and the server enforces the same rule.
+  DateTime? get _courierDeliveredAt =>
+      _rawDate(widget.data['courierDeliveredAt']);
+
+  /// Support window start: buyer confirm time when set, else the
+  /// auto-confirm moment 48 hours after courier delivery.
+  DateTime? get _windowStart =>
+      widget.order.deliveredAt ??
+      _courierDeliveredAt?.add(const Duration(hours: 48));
+
+  DateTime? get _deadline => _windowStart?.add(const Duration(hours: 72));
+
+  /// The window runs 72 hours from the window start (buyer confirm,
+  /// or courier delivery plus 48 hours when unconfirmed), so a buyer
+  /// can report a problem as soon as the courier marks delivered.
+  /// The tracking screen gates the entry point, but this screen
+  /// re-checks: it can be reached from a stale state, and the server
+  /// enforces the same rule.
   bool get _windowOpen {
-    final deliveredAt = widget.order.deliveredAt;
-    if (deliveredAt == null) return false;
+    final deadline = _deadline;
+    if (deadline == null) return false;
+    if (_courierDeliveredAt == null && widget.order.deliveredAt == null) {
+      return false;
+    }
     if (widget.order.status != OrderStatus.delivered) return false;
     if (widget.order.disputeStatus == 'open' ||
         widget.order.disputeStatus == 'resolved') {
       return false;
     }
-    return DateTime.now().difference(deliveredAt) <
-        const Duration(hours: 72);
+    return DateTime.now().isBefore(deadline);
   }
 
   String get _closedMessage {
@@ -178,6 +281,10 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
     }
     if (widget.order.disputeStatus == 'resolved') {
       return 'The report for this order was already resolved.';
+    }
+    if (_deadline == null) {
+      return 'This order has no delivery record yet. Once the courier '
+          'marks it delivered, you can report a problem here.';
     }
     return 'The 72 hour support window for this order has closed. '
         'Write to contact@trega.in and we will still help.';
@@ -218,6 +325,13 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
 
   Future<void> _submit() async {
     if (_submitting) return;
+    if (isDeviceOffline) {
+      setState(() {
+        _error =
+            'You are offline. Connect to the internet and tap Send report again. Your text and photos stay on this screen.';
+      });
+      return;
+    }
     final description = _descriptionController.text.trim();
     if (description.length < 10) {
       setState(() {
@@ -254,7 +368,9 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
       if (!mounted) return;
       setState(() {
         _submitting = false;
-        _error = functionsErrorMessage(e);
+        _error = isNetworkError(e)
+            ? 'You are offline. Connect to the internet and tap Send report again. Your text and photos stay on this screen.'
+            : functionsErrorMessage(e);
       });
     }
   }
@@ -269,15 +385,21 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
     final title = listingAsync.valueOrNull?.product.title ??
         widget.order.listingTitle ??
         'Listing unavailable';
-    final deliveredAt = widget.order.deliveredAt;
-    final deadline =
-        deliveredAt?.add(const Duration(hours: 72));
+    final now = DateTime.now();
+    final deadline = _deadline;
+    final courierDeliveredAt = _courierDeliveredAt;
 
     return TregaScaffold(
       appBar: const _EspressoHeader(title: Text('Report a problem')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
+      body: Column(
         children: [
+          const OfflineSavedBanner(
+            message: 'You are offline, showing saved order details',
+          ),
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
           Container(
             padding: const EdgeInsets.all(20),
             decoration: BoxDecoration(
@@ -301,11 +423,23 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
                   '${formatINR(widget.order.amount)}',
                   style: textTheme.bodySmall,
                 ),
+                if (courierDeliveredAt != null &&
+                    widget.order.deliveredAt == null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'The courier marked this delivered on '
+                    '${formatDayTime(courierDeliveredAt)}. You can report a problem now, even before confirming delivery.',
+                    style: textTheme.bodySmall?.copyWith(
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ],
                 if (deadline != null && _windowOpen) ...[
                   const SizedBox(height: 8),
                   Text(
                     'You can report a problem until '
-                    '${formatDayTime(deadline)}.',
+                    '${formatDayTime(deadline)} '
+                    '(${_timeLeftText(deadline, now)} left).',
                     style: textTheme.bodySmall?.copyWith(
                       color: AppColors.textSecondary,
                     ),
@@ -416,6 +550,9 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
               textAlign: TextAlign.center,
             ),
           ],
+              ],
+            ),
+          ),
         ],
       ),
     );

@@ -18,7 +18,18 @@ by design, negotiation happens through structured bids/offers.
 | kycNote | string? | admin note set on manual verify/reject via `setUserKycStatus` (shown in the admin panel) |
 | kycName | string? | from Aadhaar (on verified) |
 | kycDob | string? | from Aadhaar (on verified) |
+| ratingAvg | number | server-written average of visible ratings, 0 when none; maintained by `submitRating` / `hideRating` |
+| ratingCount | number | server-written count of visible ratings |
+| completedSales | number | server-written count of delivered sales; incremented by `confirmDelivery` and backfilled from orders by the publish checks when missing or stale |
+| completedPurchases | number | server-written count of delivered purchases, same maintenance as completedSales |
+| banned | boolean? | server/admin only; true blocks selling, bidding, accepting and KYC (see `bannedIdentities`) |
+| bannedAt / banReason | timestamp? / string? | set by `banUser`; kept as history after an unban |
+| unbannedAt / unbannedBy | timestamp? / string? | set by `unbanUser` |
 | createdAt | timestamp | |
+
+The client update allow-list in `firestore.rules` is unchanged, so
+none of the aggregate or ban fields above are client-writable, and
+user creation rejects them outright.
 
 ### `users/{uid}/private/{docId}`, owner-only private data
 
@@ -75,6 +86,20 @@ unenforced.
 |---|---|---|
 | minAndroidBuild | number | integer, minimum Android build number, `0` or absent means unenforced |
 | minIosBuild | number | integer, minimum iOS build number, `0` or absent means unenforced |
+| flags | map? | feature flags for rollback, see below |
+
+Feature flags (`flags` map, added 2026-12-19). Every flag has a
+bundled default that applies when the doc, the map or the key is
+absent, on both the server (`readFeatureFlags` in `safety.ts`, one
+doc get per handler run) and the app, so a missing config can never
+silently disable a safety check. Console writes only, like the rest
+of `config/app`.
+
+| Flag | Default | Effect |
+|---|---|---|
+| videoRequired | true | when true, a new listing without a video is routed to admin review with the `missing_video` flag; when false, listings may go live without a video (the app also stops requiring one) |
+| savedSearchAlerts | true | when false, the saved-search match trigger is a no-op (saved searches still save, nobody is notified) |
+| ratingsEnabled | true | when false, `submitRating` refuses new ratings and the app hides rating prompts; existing ratings stay readable |
 
 Enforcement is per platform. At launch (splash flow) the app reads this
 doc and compares the installed build number (integer, from
@@ -148,7 +173,9 @@ Tiers: `kycOtp` (5/hr per account+IP), `kycVerify` (10/10min),
 `bootstrap` (5/hr), `webhook` (120/hr per IP), `adminOps` (120/hr),
 `bids` (60/hr), `payments` (30/hr), `deleteAccount` (3/day),
 `views` (300/hr), `listingDelete` (10/hr), `shipmentRetry` (20/hr),
-`disputes` (10/hr), `parcelInfo` (20/hr).
+`disputes` (10/hr), `parcelInfo` (20/hr), `ratings` (20/hr),
+`deliveryConfirm` (30/hr), `savedSearches` (30/hr),
+`listingEdit` (30/hr).
 Exceeding a limit blocks with exponential backoff
 (`blockBaseSec * 2^(violations-1)`, capped at `blockMaxSec`); a clean
 window resets the violation count, so backoff never becomes a lockout.
@@ -176,8 +203,19 @@ false` for clients).
 | price | number | INR |
 | condition | string | `brand_new` \| `like_new` \| `good` \| `fair` |
 | photos | string[] | Storage URLs |
-| videoUrl | string? | Storage URL (video-verified listing) |
-| status | string | `draft` → `live` → `sold` → `archived` (48h after payment), or `rejected` (`pending` kept for legacy docs) |
+| videoUrl | string? | Storage URL of the listing video; mandatory for new listings while `flags.videoRequired` is on (checked server-side, see publish checks below) |
+| videoPosterUrl | string? | Storage URL of the video poster frame |
+| videoDurationSec | number? | video length in seconds, client-reported |
+| photoHashes | string[]? | one 64-bit dHash per photo as 16-char hex, computed client-side at publish; the server compares them for duplicate detection |
+| reviewFlags | string[]? | server-written only. Values: `duplicate_photo`, `duplicate_serial`, `new_seller_high_value`, `price_below_market`, `missing_video`, `location_unverified`. All but `location_unverified` route the listing to `pending` |
+| reviewFlagDetails | map? | server-written detail per flag, e.g. `{duplicate_photo: {matchedListingId, distance}, price_below_market: {median, sampleSize, price}}` |
+| checksDoneAt | timestamp? | server-written when the publish safety checks ran; guards them to exactly one run |
+| serialMasked | string? | last 4 chars of the serial as `....1234`; the full serial lives only in `private/details` |
+| pickupLatApprox / pickupLngApprox | number? | pickup coordinates rounded to 2 decimal places (about a 1 km grid) for public distance buckets |
+| locationVerified | boolean? | true when the pickup point came from a GPS fix, false for manual entry |
+| previousPrice | number? | price before the last `editListingPrice`, for price-drop display |
+| priceUpdatedAt | timestamp? | server-set on price edit |
+| status | string | `draft` → `live` → `sold` → `archived` (48h after payment), `pending` (publish checks or an admin hold routed it to review), or `rejected` |
 | rejectionReason | string? | set when flagged/rejected |
 | acceptedBidId | string? | bids/{id} once seller accepts an offer |
 | soldTo | string? | buyer uid, set when payment succeeds; gates who may still read the listing after it archives |
@@ -188,10 +226,45 @@ false` for clients).
 | weightKg | number? | packed parcel weight in kg, legacy: captured in the sell flow only by the build that shipped parcel capture; the sell flow no longer asks, new listings carry no parcel fields, and the shipment backend reads the order's parcel fields first |
 | lengthCm / breadthCm / heightCm | number? | packed box dimensions in cm, same legacy capture; caps 0.1 to 50 kg and 1 to 200 cm per side, enforced by the after-sale parcel prompt and clamped server-side |
 
-Write rule of thumb: clients create with `status: "draft"`; the
-`onListingCreate` trigger flips it to `live` immediately and notifies
-admins (reactive moderation, the team reviews new listings and flags
-suspicious ones after the fact). `reviewListing` (admin claim) may set
+Publish sequence (verified against the app): the sell flow creates
+the draft first with an empty `photos` array, because Storage rules
+need the listing to exist before media can upload under
+`listingMedia/{listingId}/`. Media URLs, hashes and video fields
+land in a later update, and `private/details` is written in parallel
+with that update. The publish safety checks therefore cannot run at
+create time:
+
+- `onListingCreate` does the fast rejects that need no media (price
+  floor, banned seller) and runs the checks at once only if the
+  create payload already carries media.
+- `onListingUpdate` runs the checks when a draft first has photos
+  plus a video or photo hashes attached.
+- `onListingPrivateDetailsWrite` re-attempts the checks when the
+  private doc lands second (subcollection writes never fire the
+  parent trigger), and rechecks a serial added after the checks ran.
+- `sweepStaleDrafts` (hourly) force-checks drafts older than 30
+  minutes that have photos but no checks (older app builds, or a
+  publish interrupted after the media step).
+
+The checks (`runListingChecks` in `safety.ts`, guarded by
+`checksDoneAt` so they run exactly once) write `reviewFlags` /
+`reviewFlagDetails` and flip the draft: `rejected` for a banned
+seller, a price below the floor, or a new seller (no completed
+sales) who already holds 3 live or pending listings; `pending`
+when any routing flag fires (`missing_video` while
+`flags.videoRequired` is on, `new_seller_high_value` for a new
+seller above Rs 20,000, `duplicate_photo` at Hamming distance 6 or
+less against another seller's live or pending listing in the newest
+500, `duplicate_serial` via `serialIndex`, `price_below_market`
+below 0.3 of the category median with at least 8 samples); `live`
+otherwise. `location_unverified` (pickup point not from GPS) is an
+admin visibility flag and never routes alone. The admin inbox
+notification reflects the outcome and the flags, and the seller is
+notified when a listing lands in pending or rejected. Going live
+(through the checks or an admin approval) refreshes
+`categoryStats` and notifies matching saved searches.
+
+`reviewListing` (admin claim) may set
 `live`/`rejected` from `live` or legacy `pending`. Payment flips a
 listing to `sold` (`applyPaymentSuccess`, shared by the webhook and
 `verifyPayment`); the hourly `archiveSoldListings` schedule flips `sold`
@@ -231,7 +304,13 @@ Never on the public listing doc. Readable only by the seller and admins
 
 | Field | Type | Notes |
 |---|---|---|
-| pickupAddress | map | `line1`, `line2` (optional landmark), `city`, `state`, `pincode` |
+| pickupAddress | map | `line1`, `line2` (optional landmark), `city`, `state`, `pincode`; may also carry the seller's `payoutUpi` snapshot from publish |
+| serialNumber | string? | full IMEI or serial, owner/admin only, never on the public listing doc; the server indexes its normalized hash in `serialIndex` for duplicate detection |
+| pickupLat / pickupLng | number? | full-precision pickup coordinates |
+| pickupAccuracyM | number? | GPS accuracy of the fix in metres |
+| pickupCapturedAt | timestamp? | when the coordinates were captured |
+| pickupPointVersion | number? | starts at 1 at publish, bumps on every `updateListingPickup` |
+| locationSource | string? | `gps` or `manual` |
 | updatedAt | timestamp | |
 
 ### `shiprocketPickups/{sellerUid}`
@@ -279,7 +358,12 @@ the Shiprocket panel.
 | currency | string | `INR` |
 | paymentStatus | string | `PENDING` \| `SUCCESS` \| `FAILED` \| `USER_DROPPED` \| `CANCELLED`. `PENDING` from acceptance through the 24 hour payment window; `CANCELLED` when the window ends unpaid or the seller cancels the acceptance. A late payment on a cancelled order flips it to `SUCCESS` with `latePaymentAfterCancel: true` for manual refund, with no sale side effects |
 | status | string | `placed` → `pickup_scheduled` → `picked_up` → `in_transit` → `out_for_delivery` → `delivered`, plus `cancelled`, `returned` |
-| deliveredAt | timestamp? | first delivery only, stamped by the Shiprocket webhook or the admin manual update, whichever delivers first; starts the 72-hour support window and the settlement clock, never rewritten |
+| deliveredAt | timestamp? | start of the 72-hour support window and the settlement clock; set by the buyer confirm (`confirmDelivery`) or by the 48-hour auto-confirm sweep, never rewritten. Legacy orders stamped it at courier delivery and keep that value |
+| courierDeliveredAt | timestamp? | when the courier or an admin first marked the order delivered; set-once |
+| buyerConfirmedAt | timestamp? | when the buyer confirmed receipt via `confirmDelivery` |
+| deliveryProof | string? | `buyer_confirmed` or `courier_timeout` (the 48-hour sweep confirmed it) |
+| aggregatesCounted | boolean? | set once when the order's completed sale and purchase were counted into the user aggregates |
+| statusHistory | array? | order timeline: `{status, at, by: system\|buyer\|seller\|admin\|courier, note?}` entries appended on every status or payment transition by `appendStatusHistory` (`orderHistory.ts`); absent on legacy orders, whose timeline falls back to the existing timestamp fields |
 | cfOrderId | number? | Cashfree order id |
 | cfOrderRef | string? | our `trega_<orderId>` reference |
 | paymentSessionId | string? | for the Cashfree SDK |
@@ -311,6 +395,25 @@ the Shiprocket panel.
 | refundReference | string? | refund reference recorded by the admin |
 | createdAt | timestamp | |
 
+Delivery rule (2026-12-19): when the courier or an admin marks an
+order delivered, the backend sets `courierDeliveredAt` (set-once),
+moves `status` to `delivered`, opens the settlement record
+(`settlementStatus: pending`), and notifies the buyer
+(`delivery_confirm_needed`) to confirm receipt. The buyer confirm
+(`confirmDelivery`) sets `buyerConfirmedAt`, `deliveredAt` to the
+confirm time and `deliveryProof: buyer_confirmed`, which starts the
+72-hour support window, and notifies the seller
+(`delivery_confirmed`). If the buyer does not confirm within 48
+hours of `courierDeliveredAt`, the hourly sweep (riding
+`releaseSettlements` in `disputes.ts`) sets
+`deliveredAt = courierDeliveredAt + 48h` and
+`deliveryProof: courier_timeout`, starting the window then. Disputes
+use `deliveredAt` when set, else `courierDeliveredAt`, so a buyer
+can always report a problem once the courier says delivered;
+settlement release uses `deliveredAt` as before. Legacy orders with
+`deliveredAt` already stamped at courier delivery are untouched:
+confirming one only records `buyerConfirmedAt`.
+
 ### `disputes/{orderId}` (one report per order, doc id = order id)
 
 Written only by the `fileDispute` / `resolveDispute` callables; clients
@@ -325,7 +428,7 @@ never write dispute docs directly (see `firestore.rules`).
 | description | string | 10 to 1000 chars, the buyer's account of the problem |
 | photoUrls | string[] | 0 to 4 evidence photos under `disputeEvidence/{orderId}/` in Storage |
 | status | string | `open` \| `resolved_buyer` \| `resolved_seller` |
-| filedAt | timestamp | must be within 72 hours of the order's `deliveredAt`, enforced server-side |
+| filedAt | timestamp | must be within 72 hours of the order's `deliveredAt` (or `courierDeliveredAt` when the buyer has not confirmed yet), enforced server-side |
 | resolvedAt | timestamp? | |
 | resolutionNote | string? | admin's note |
 | refundReference | string? | recorded when resolved in the buyer's favor |
@@ -334,6 +437,106 @@ Filing freezes the settlement (`settlementStatus: held`) until resolved.
 Resolving in the seller's favor releases it (`eligible`) at once, the
 single allowed report is spent. Resolving in the buyer's favor cancels
 the payout and records the refund.
+
+### `ratings/{orderId}_{raterUid}`
+
+One rating per side per order, enforced by the doc id. Written only
+by the `submitRating` callable; `hideRating` (admin) toggles
+visibility and recomputes the ratee aggregates over visible ratings.
+
+| Field | Type | Notes |
+|---|---|---|
+| orderId / listingId | string | |
+| raterUid / rateeUid | string | |
+| raterRole | string | `buyer` or `seller` |
+| stars | number | integer 1 to 5 |
+| text | string? | optional, max 300 chars |
+| hidden | boolean | admin moderation; hidden ratings are readable only by admins and the author (rules) |
+| createdAt | timestamp | |
+
+Profile rating lists query by `rateeUid` (single-field) and sort in
+code; no composite index is needed at this scale.
+
+### `bannedIdentities/{id}`
+
+Ban records so a banned person cannot return on a fresh account.
+Doc id is the phone hash when a phone is known, else `uid_{uid}`.
+Written only by `banUser` / `unbanUser`; admin-read in rules.
+Account deletion deliberately keeps these records.
+
+| Field | Type | Notes |
+|---|---|---|
+| phoneHash | string? | sha256 hex of `trega-phone:` plus the E.164 phone |
+| aadhaarFingerprint | string? | the existing KYC fingerprint, or null when the user never verified |
+| uid | string | the banned account |
+| reason | string | admin-supplied |
+| bannedBy | string | admin uid |
+| bannedAt | timestamp | |
+| active | boolean | false after an unban |
+
+Enforcement: `requestAadhaarOtp` refuses a banned account or an
+active phone-hash ban; `verifyAadhaarOtp` refuses an active
+fingerprint ban before calling the provider; `placeBid` and
+`acceptBid` refuse a banned caller; listing creation is blocked in
+rules and rejected by the publish checks. `banUser` also rejects
+the user's live and pending listings and cancels their open bids
+(placed and received); accepted bids are left to the hourly expiry
+sweep, which cancels the unpaid order.
+
+### `savedSearches/{searchId}`
+
+Written only by the `saveSearch` / `deleteSavedSearch` callables
+(cap 10 per user, enforced in the callable). Owners read their own.
+
+| Field | Type | Notes |
+|---|---|---|
+| uid | string | |
+| query | string | lowercase substring matched against the listing title, may be empty |
+| categoryId | string? | null matches every category |
+| maxPrice | number? | INR cap, null means no cap |
+| city | string? | lowercase city, null means any |
+| createdAt | timestamp | |
+| lastNotifiedAt | timestamp? | last match notification; a search that notified within 30 minutes is skipped |
+
+Matching runs when a listing becomes live: candidates come from
+single-field queries on `categoryId` (the listing's category, plus
+explicit null), then query, price and city are filtered in code.
+Each user gets at most one `saved_search_match` notification per
+listing. The whole match is a no-op while `flags.savedSearchAlerts`
+is off.
+
+### `categoryStats/{categoryId}`
+
+Server-maintained category price medians feeding the
+`price_below_market` check. Recomputed when a listing goes live,
+leaves live, or changes price or category while live, from the
+newest 200 live listings in the category (existing
+`status + categoryId + createdAt` index; no new index needed).
+Admin-read in rules.
+
+| Field | Type | Notes |
+|---|---|---|
+| medianPrice | number | median live price in INR, 0 when empty |
+| sampleSize | number | live listings in the recompute window |
+| updatedAt | timestamp | |
+
+### `serialIndex/{sha256}`
+
+Duplicate-serial index. Doc id is the sha256 hex of the normalized
+serial (uppercase, spaces and dashes removed); the serial itself
+stays in `listings/{id}/private/details`. Functions-only in rules,
+like `aadhaarIndex`.
+
+| Field | Type | Notes |
+|---|---|---|
+| listingId | string | listing currently holding the serial |
+| sellerId | string | its seller |
+| updatedAt | timestamp | |
+
+The publish checks claim the index in the same transaction as the
+listing write: a different seller holding the serial flags
+`duplicate_serial` and routes the listing to review; the same
+seller relisting their own item just moves the pointer.
 
 ### `kycVerifications/{uid}`
 | Field | Type | Notes |
@@ -379,7 +582,7 @@ Never store `photo_link` / XML blobs here.
 | Field | Type | Notes |
 |---|---|---|
 | title / body | string | |
-| type | string | `bid_received` \| `outbid` \| `bid_accepted` \| `bid_rejected` \| `listing_flagged` \| `kyc_verified` \| `kyc_rejected` \| `order_update` \| `shipment_update` \| `payment_received` \| `fulfillment_update` \| `dispute_filed` \| `dispute_resolved` \| `settlement_paid` \| `acceptance_expired` \| legacy `bid`/`order`/`listing` |
+| type | string | `bid_received` \| `outbid` \| `bid_accepted` \| `bid_rejected` \| `listing_flagged` \| `kyc_verified` \| `kyc_rejected` \| `order_update` \| `shipment_update` \| `payment_received` \| `fulfillment_update` \| `dispute_filed` \| `dispute_resolved` \| `settlement_paid` \| `acceptance_expired` \| `price_drop` \| `saved_search_match` \| `rating_received` \| `delivery_confirmed` \| `delivery_confirm_needed` \| `parcel_info_received` \| `shipment_booked` \| `picked_up` \| `out_for_delivery` \| `support_window_ending` \| `settlement_eligible` \| legacy `bid`/`order`/`listing` |
 | read | boolean | clients may only flip this (see `firestore.rules`) |
 | createdAt | timestamp | |
 | data | map | deep-link payload the app opens on tap: `listingId` / `bidId` / `orderId` (only the relevant keys are set) |
@@ -419,6 +622,27 @@ Writers (in `trega_functions/src/disputes.ts`):
 - `resolveDispute` callable → `dispute_resolved` to the buyer and the
   seller, with the outcome.
 - `markSettlementPaid` callable → `settlement_paid` to the seller.
+
+Writers (feature build 2026-12-19):
+- Publish checks (`safety.ts`) → `listing_flagged` to the seller when
+  a listing lands in `pending` ("under review") or is rejected.
+- `editListingPrice` → `price_drop` to favouriters (`likedBy`) when
+  the price drops and the listing stays live.
+- Saved-search matching (`alerts.ts`, on a listing going live) →
+  `saved_search_match` to matching buyers.
+- `submitRating` → `rating_received` to the ratee.
+- `confirmDelivery` → `delivery_confirmed` to the seller.
+- `updateOrderFulfillment` (admin delivery mark) →
+  `delivery_confirm_needed` to the buyer, `fulfillment_update` to
+  the seller. The courier webhook path sends the same
+  `delivery_confirm_needed` when the courier marks delivery.
+- `banUser` → `listing_flagged` to the banned user ("account
+  banned") and `bid_rejected` to buyers whose open bids on the
+  banned seller's listings were cancelled.
+- Order workflow (shiprocket.ts / disputes.ts): `parcel_info_received`,
+  `shipment_booked`, `picked_up`, `out_for_delivery`,
+  `support_window_ending` (once, 48h into the support window) and
+  `settlement_eligible` (when a payout becomes payable).
 
 Writers (in `trega_functions/src/shiprocket.ts`):
 - `onOrderPaid` trigger → `parcel_info_needed` to the seller on
@@ -463,7 +687,7 @@ One doc per broadcast, this is the admin panel's campaign history.
 |---|---|---|
 | orderId / listingId | string | |
 | reviewerId / revieweeId | string | |
-| rating | number | 1–5 |
+| rating | number | 1-5 |
 | comment | string? | |
 | createdAt | timestamp | |
 
@@ -549,10 +773,14 @@ Admin (`trega_functions/src/admin.ts`, `admin` custom claim required):
   making offers needs no KYC since 2026-11-04).
 - `updateOrderFulfillment({orderId, status?, trackingNote?})`, advances
   order fulfillment from the admin panel's Orders page. Payment status is
-  owned by the Cashfree webhook and cannot be set here. Setting `delivered`
-  stamps `deliveredAt` (first delivery only) and opens the settlement
-  record; setting `returned` after delivery holds the payout. Every
-  status or note change notifies the buyer and the seller.
+  owned by the Cashfree webhook and cannot be set here. Setting
+  `delivered` stamps `courierDeliveredAt` (first delivery only),
+  opens the settlement record and asks the buyer to confirm
+  (`delivery_confirm_needed`); `deliveredAt` is set by the buyer
+  confirm or the 48-hour sweep, per the delivery rule. Setting
+  `returned` after delivery holds the payout. Every status change
+  appends to `statusHistory`; status or note changes notify the
+  parties.
 - `resolveDispute({orderId, decision: "buyer" | "seller", note?,
   refundReference?})`, resolves an open delivery report. Buyer favor
   records the refund and cancels the payout; seller favor releases the
@@ -573,19 +801,74 @@ Disputes + settlement (`trega_functions/src/disputes.ts`):
 
 - `fileDispute({orderId, reason, description, photoUrls?})`, buyer only.
   The order must be `delivered` and inside the 72-hour window from
-  `deliveredAt`; one report per order. Filing freezes the settlement
-  (`held`) and notifies the seller. Rate tier `disputes`.
+  `deliveredAt` (falling back to `courierDeliveredAt` before a buyer
+  confirm, per the delivery rule); one report per order. Filing
+  freezes the settlement (`held`) and notifies the seller. Rate tier
+  `disputes`.
 - `releaseSettlements` (hourly schedule): flips delivered orders whose
   window passed with no open report from `pending` to `eligible`.
+  The same hourly run carries the 48-hour delivery auto-confirm
+  sweep and the `support_window_ending` notice.
+
+Safety, ratings and alerts (feature build 2026-12-19, `safety.ts`,
+`ratings.ts`, `alerts.ts`, `marketplace.ts`):
+
+- Publish checks are triggers, not callables: `onListingUpdate`
+  (checks on media attach, saved-search matching and category stats
+  on going live), `onListingPrivateDetailsWrite` (checks re-attempt
+  and late-serial recheck), `sweepStaleDrafts` (hourly, drafts older
+  than 30 minutes). See the publish sequence under `listings/{id}`.
+- `editListingPrice({listingId, price})`, seller only, listing `live`
+  or `pending`, price at or above the floor. Sets `price`,
+  `previousPrice`, `priceUpdatedAt`; re-runs price sanity (a
+  triggered check sends a live listing back to `pending`); refreshes
+  `categoryStats`; notifies `likedBy` favouriters with `price_drop`
+  on a drop while the listing stays live. Rate tier `listingEdit`.
+  Direct client price writes are blocked in rules.
+- `updateListingPickup({listingId, pickupAddress, pickupLat?,
+  pickupLng?, pickupAccuracyM?, locationSource?})`, seller only.
+  Writes the private pickup fields with a `pickupPointVersion` bump
+  and the public `city`, rounded approximate coordinates and
+  `locationVerified` (`gps` only). Orders are untouched: Shiprocket
+  reads the listing private details at shipment creation with a
+  versioned pickup nickname, so an edit before booking applies to
+  that shipment and an edit after booking changes nothing. Rate
+  tier `listingEdit`.
+- `confirmDelivery({orderId})`, buyer only, order `delivered` (or
+  `out_for_delivery` with `courierDeliveredAt`). Sets
+  `buyerConfirmedAt`; on the first confirm also `deliveredAt`,
+  `deliveryProof: buyer_confirmed`, the settlement record and the
+  completed sale and purchase aggregates. Idempotent on repeat
+  calls. Rate tier `deliveryConfirm`.
+- `submitRating({orderId, stars, text?})`, buyer or seller of a
+  delivered order (`deliveredAt` set or status `delivered`), one
+  rating per side, refused while `flags.ratingsEnabled` is off.
+  Updates the ratee aggregates transactionally and notifies them
+  (`rating_received`). Rate tier `ratings`.
+- `saveSearch({query?, categoryId?, maxPrice?, city?})` and
+  `deleteSavedSearch({searchId})`, owner only, cap 10 saved searches
+  per user. Rate tier `savedSearches`.
+- `banUser({uid, reason})` / `unbanUser({uid})` (admin): see
+  `bannedIdentities` above. Rate tier `adminOps`.
+- `hideRating({ratingId, hidden})` (admin): toggles rating
+  visibility and recomputes the ratee aggregates over visible
+  ratings. Rate tier `adminOps`.
+- KYC ban gates: `requestAadhaarOtp` refuses banned accounts and
+  active phone-hash bans; `verifyAadhaarOtp` refuses active
+  fingerprint bans before the provider call. `placeBid` and
+  `acceptBid` refuse banned callers.
 
 Account (`trega_functions/src/account.ts`):
 
 - `deleteAccount()`, wipes the caller's account completely: `users/{uid}`
   and all its subcollections, the user's listings (+ private details, media
   in Storage, bids on them), bids placed, orders as buyer or seller, reviews
-  by/about the user, reports filed, `kycVerifications/{uid}`, the user's
+  and ratings by/about the user, saved searches, `serialIndex` claims,
+  reports filed, `kycVerifications/{uid}`, the user's
   `aadhaarIndex` claims (frees the Aadhaar for a future account), the avatar,
-  and finally the Firebase Auth user. No undo; the app confirms explicitly.
+  and finally the Firebase Auth user. `bannedIdentities` records are kept
+  on purpose, so a ban survives account deletion. No undo; the app
+  confirms explicitly.
 
 Shiprocket courier integration (`trega_functions/src/shiprocket.ts`):
 
@@ -644,8 +927,14 @@ Shiprocket courier integration (`trega_functions/src/shiprocket.ts`):
   charges.
 
 ## Storage
-`listingMedia/{listingId}/{filename}`, listing photos and videos.
+`listingMedia/{listingId}/{filename}`, listing photos, the video
+poster and the listing video. Seller-only writes (listing lookup in
+`storage.rules`): images under 10 MB, MP4 or QuickTime video under
+60 MB. The `validateUpload` trigger sniffs magic bytes and deletes
+anything that is not a real image, or a real MP4/QuickTime under
+`listingMedia/`.
 `avatars/{uid}.jpg`, profile pictures.
+`disputeEvidence/{orderId}/{filename}`, report evidence photos.
 
 ## Composite indexes (`firestore.indexes.json`, deployed with `firebase deploy`)
 
@@ -659,4 +948,13 @@ Shiprocket courier integration (`trega_functions/src/shiprocket.ts`):
 - `orders`: `buyerId` ASC + `createdAt` DESC (my purchases)
 - `orders`: `sellerId` ASC + `createdAt` DESC (my sales)
 - `categories`: `active` ASC + `sortOrder` ASC
+
+Feature build 2026-12-19 adds no composite indexes. The new queries
+are single-field plus in-code filters: publish checks scan listings
+by `createdAt` (newest 500) and seller listings by `sellerId`;
+category stats reuse the `status + categoryId + createdAt` index
+above; ratings read by `rateeUid` and sort in code; saved searches
+match by `categoryId` (including explicit null); ban lookups query
+`bannedIdentities` by `phoneHash`, `aadhaarFingerprint` or `uid`;
+`serialIndex` is a doc-id lookup.
 

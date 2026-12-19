@@ -1,0 +1,297 @@
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+import 'package:trega/core/icons/phosphor_icons.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/models/rating.dart';
+import '../../../core/theme/app_colors.dart';
+import '../../../core/theme/app_shadows.dart';
+import '../../../core/utils/format.dart';
+import '../../../core/widgets/empty_state.dart';
+import '../../../core/widgets/motion.dart';
+import '../../../core/widgets/no_internet_state.dart';
+import '../../../core/widgets/rating_stars.dart';
+import '../../../core/widgets/trega_app_bar.dart';
+import '../../../core/widgets/trega_scaffold.dart';
+
+/// Who left a rating, from the receiver point of view.
+extension UserRatingDisplay on UserRating {
+  String get fromLabel =>
+      raterRole == 'buyer' ? 'From a buyer' : 'From a seller';
+}
+
+/// Ratings received by [uid], newest first.
+///
+/// Two equality filters (rateeUid, hidden == false): Firestore
+/// serves multiple equality filters by merging single-field
+/// indexes, so no composite index is needed, and the hidden filter
+/// keeps the query provable against the ratings read rule. Sorting
+/// happens in code.
+Stream<List<UserRating>> watchReceivedRatings(
+  WidgetRef ref,
+  String uid,
+) {
+  return ref
+      .watch(firestoreProvider)
+      .collection('ratings')
+      .where('rateeUid', isEqualTo: uid)
+      .where('hidden', isEqualTo: false)
+      .snapshots()
+      .map((snap) {
+    final items = snap.docs
+        .map((d) => UserRating.fromFirestore(d.data(), d.id))
+        .toList();
+    items.sort((a, b) {
+      final at = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      final bt = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+      return bt.compareTo(at);
+    });
+    return items;
+  });
+}
+
+/// Ratings list with its own loading, error and empty states.
+/// [limit] trims it for the profile preview.
+class ReceivedRatingsList extends ConsumerStatefulWidget {
+  final String uid;
+  final int? limit;
+
+  const ReceivedRatingsList({super.key, required this.uid, this.limit});
+
+  @override
+  ConsumerState<ReceivedRatingsList> createState() =>
+      _ReceivedRatingsListState();
+}
+
+class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList> {
+  int _streamNonce = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<List<UserRating>>(
+      key: ValueKey(_streamNonce),
+      stream: watchReceivedRatings(ref, widget.uid),
+      builder: (context, snap) {
+        if (snap.connectionState == ConnectionState.waiting) {
+          return const RowSkeleton();
+        }
+        if (snap.hasError) {
+          return errorStateFor(
+            snap.error!,
+            title: 'Couldn\'t load ratings',
+            onRetry: () => setState(() => _streamNonce++),
+          );
+        }
+        final all = snap.data ?? const <UserRating>[];
+        if (all.isEmpty) {
+          return const EmptyState(
+            icon: PhosphorIconsRegular.star,
+            title: 'No ratings yet',
+            subtitle:
+                'Ratings appear here after a completed order, when the other side rates the experience.',
+          );
+        }
+        final items =
+            widget.limit == null ? all : all.take(widget.limit!).toList();
+        return Column(
+          children: [
+            for (var i = 0; i < items.length; i++)
+              Entrance(
+                index: i % 8,
+                child: _RatingTile(rating: items[i]),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// One rating row: stars, words, date, and the listing it came
+/// from (title and photo fetched by id, best-effort).
+class _RatingTile extends ConsumerWidget {
+  final UserRating rating;
+
+  const _RatingTile({required this.rating});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final textTheme = Theme.of(context).textTheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        // NOTE: not const, Border.all has no const constructor.
+        borderRadius: BorderRadius.circular(24),
+        color: AppColors.surface,
+        border: Border.all(color: AppColors.divider),
+        boxShadow: AppShadows.soft,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              RatingStars(
+                ratingAvg: rating.stars.toDouble(),
+                ratingCount: 1,
+                size: 15,
+                showLabel: false,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                rating.fromLabel,
+                style: textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              if (rating.createdAt != null)
+                Text(
+                  timeAgo(rating.createdAt!),
+                  style: textTheme.bodySmall,
+                ),
+            ],
+          ),
+          if (rating.text.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(rating.text.trim(), style: textTheme.bodyMedium),
+          ],
+          if (rating.listingId.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            _RatingListingLine(listingId: rating.listingId),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Listing title and thumbnail for a rating row. A missing listing
+/// (deleted after the sale) simply omits the line.
+class _RatingListingLine extends ConsumerWidget {
+  final String listingId;
+
+  const _RatingListingLine({required this.listingId});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return FutureBuilder<Map<String, dynamic>?>(
+      future: ref
+          .watch(firestoreProvider)
+          .collection('listings')
+          .doc(listingId)
+          .get()
+          .then((doc) => doc.data())
+          .catchError((_) => null),
+      builder: (context, snap) {
+        final data = snap.data;
+        if (data == null) return const SizedBox.shrink();
+        final title = (data['title'] as String?)?.trim() ?? '';
+        if (title.isEmpty) return const SizedBox.shrink();
+        final photos = (data['photos'] as List?)?.whereType<String>();
+        final photo =
+            (photos != null && photos.isNotEmpty) ? photos.first : null;
+        return Row(
+          children: [
+            if (photo != null)
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: CachedNetworkImage(
+                  imageUrl: photo,
+                  width: 36,
+                  height: 36,
+                  fit: BoxFit.cover,
+                  errorWidget: (_, __, ___) => const SizedBox.shrink(),
+                ),
+              ),
+            if (photo != null) const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Full ratings screen: summary header plus every rating received.
+class MyRatingsScreen extends ConsumerWidget {
+  const MyRatingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final uid = ref.watch(currentUidProvider);
+    return TregaScaffold(
+      appBar: TregaAppBar(title: const Text('My ratings')),
+      body: uid == null
+          ? const EmptyState(
+              icon: PhosphorIconsRegular.star,
+              title: 'Not signed in',
+              subtitle: 'Sign in to see your ratings.',
+            )
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                _RatingsSummary(uid: uid),
+                const SizedBox(height: 16),
+                ReceivedRatingsList(uid: uid),
+              ],
+            ),
+    );
+  }
+}
+
+/// Average, count and completed sales from the user doc aggregates
+/// (server-written by the rating and settlement paths).
+class _RatingsSummary extends ConsumerWidget {
+  final String uid;
+
+  const _RatingsSummary({required this.uid});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return StreamBuilder(
+      stream: ref.watch(firestoreServiceProvider).watchUser(uid),
+      builder: (context, snap) {
+        final user = snap.data;
+        final textTheme = Theme.of(context).textTheme;
+        return Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            // NOTE: not const, Border.all has no const constructor.
+            borderRadius: BorderRadius.circular(24),
+            color: AppColors.surface,
+            border: Border.all(color: AppColors.divider),
+            boxShadow: AppShadows.soft,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              RatingStars(
+                ratingAvg: user?.ratingAvg ?? 0,
+                ratingCount: user?.ratingCount ?? 0,
+                size: 22,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                (user?.completedSales ?? 0) > 0
+                    ? '${user!.completedSales} completed '
+                        '${user.completedSales == 1 ? 'sale' : 'sales'} on Trega'
+                    : 'Completed sales will show here after your first order settles.',
+                style: textTheme.bodyMedium,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

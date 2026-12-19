@@ -17,6 +17,22 @@ class AppUser {
   final int reviewsCount;
   final DateTime? joinedAt;
 
+  /// Server-written rating aggregates from `users/{uid}`:
+  /// average stars (0 when unrated) and how many ratings back it.
+  /// [rating] and [reviewsCount] mirror these for older call sites.
+  final double ratingAvg;
+  final int ratingCount;
+
+  /// Server-written completed order counts. A seller with
+  /// [completedSales] of 0 is a new seller and gets listing limits.
+  final int completedSales;
+  final int completedPurchases;
+
+  /// True when an admin banned this account. Server-written only.
+  final bool banned;
+  final DateTime? bannedAt;
+  final String? banReason;
+
   const AppUser({
     required this.id,
     required this.name,
@@ -28,7 +44,18 @@ class AppUser {
     this.rating = 0,
     this.reviewsCount = 0,
     this.joinedAt,
+    this.ratingAvg = 0,
+    this.ratingCount = 0,
+    this.completedSales = 0,
+    this.completedPurchases = 0,
+    this.banned = false,
+    this.bannedAt,
+    this.banReason,
   });
+
+  /// True until the first sale completes. New sellers can hold at
+  /// most 3 live listings, and listings over Rs 20,000 get a review.
+  bool get isNewSeller => completedSales == 0;
 
   factory AppUser.fromJson(Map<String, dynamic> json) {
     return AppUser(
@@ -43,6 +70,18 @@ class AppUser {
       joinedAt: json['joined_at'] == null
           ? null
           : DateTime.tryParse(json['joined_at'] as String),
+      ratingAvg: (json['rating_avg'] as num? ?? json['rating'] as num? ?? 0)
+          .toDouble(),
+      ratingCount:
+          (json['rating_count'] as num? ?? json['reviews_count'] as num? ?? 0)
+              .toInt(),
+      completedSales: (json['completed_sales'] as num? ?? 0).toInt(),
+      completedPurchases: (json['completed_purchases'] as num? ?? 0).toInt(),
+      banned: json['banned'] as bool? ?? false,
+      bannedAt: json['banned_at'] == null
+          ? null
+          : DateTime.tryParse(json['banned_at'] as String),
+      banReason: json['ban_reason'] as String?,
     );
   }
 
@@ -60,6 +99,13 @@ class AppUser {
       'rating': rating,
       'reviews_count': reviewsCount,
       'joined_at': joinedAt?.toIso8601String(),
+      'rating_avg': ratingAvg,
+      'rating_count': ratingCount,
+      'completed_sales': completedSales,
+      'completed_purchases': completedPurchases,
+      'banned': banned,
+      'banned_at': bannedAt?.toIso8601String(),
+      'ban_reason': banReason,
     };
   }
 }
@@ -76,6 +122,8 @@ class AppUser {
 /// firestore.rules).
 extension AppUserFirestore on AppUser {
   static AppUser fromFirestore(Map<String, dynamic> data, String uid) {
+    final ratingAvg = (data['ratingAvg'] as num? ?? 0).toDouble();
+    final ratingCount = (data['ratingCount'] as num? ?? 0).toInt();
     return AppUser(
       id: uid,
       name: data['name'] as String? ?? '',
@@ -84,9 +132,20 @@ extension AppUserFirestore on AppUser {
       avatarUrl: data['avatarUrl'] as String?,
       isVerifiedSeller: data['verifiedSeller'] as bool? ?? false,
       kycStatus: data['kycStatus'] as String? ?? 'unverified',
+      rating: ratingAvg,
+      reviewsCount: ratingCount,
       joinedAt: data['createdAt'] == null
           ? null
           : firestoreDate(data['createdAt']),
+      ratingAvg: ratingAvg,
+      ratingCount: ratingCount,
+      completedSales: (data['completedSales'] as num? ?? 0).toInt(),
+      completedPurchases: (data['completedPurchases'] as num? ?? 0).toInt(),
+      banned: data['banned'] as bool? ?? false,
+      bannedAt: data['bannedAt'] == null
+          ? null
+          : firestoreDate(data['bannedAt']),
+      banReason: data['banReason'] as String?,
     );
   }
 

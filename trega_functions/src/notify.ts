@@ -28,6 +28,19 @@ export const NotificationType = {
   disputeResolved: "dispute_resolved",
   settlementPaid: "settlement_paid",
   acceptanceExpired: "acceptance_expired",
+  // Feature build 2026-12-19: price drops, saved searches, ratings,
+  // delivery confirmation, and the order-workflow additions.
+  priceDrop: "price_drop",
+  savedSearchMatch: "saved_search_match",
+  ratingReceived: "rating_received",
+  deliveryConfirmed: "delivery_confirmed",
+  deliveryConfirmNeeded: "delivery_confirm_needed",
+  parcelInfoReceived: "parcel_info_received",
+  shipmentBooked: "shipment_booked",
+  pickedUp: "picked_up",
+  outForDelivery: "out_for_delivery",
+  supportWindowEnding: "support_window_ending",
+  settlementEligible: "settlement_eligible",
 } as const;
 
 /** Queues one inbox notification on a write batch. The matching FCM

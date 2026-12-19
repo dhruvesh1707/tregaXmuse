@@ -15,6 +15,7 @@ const TONES: Record<string, string> = {
   pickup_scheduled: 'bg-amber-100 text-amber-800 ring-amber-200',
   picked_up: 'bg-indigo-100 text-indigo-800 ring-indigo-200',
   in_transit: 'bg-violet-100 text-violet-800 ring-violet-200',
+  out_for_delivery: 'bg-sky-100 text-sky-800 ring-sky-200',
   delivered: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
   cancelled: 'bg-red-100 text-red-800 ring-red-200',
   returned: 'bg-orange-100 text-orange-800 ring-orange-200',
@@ -34,6 +35,8 @@ const TONES: Record<string, string> = {
   buyer: 'bg-stone-200 text-stone-700 ring-stone-300',
   active: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
   inactive: 'bg-stone-200 text-stone-700 ring-stone-300',
+  banned: 'bg-red-100 text-red-800 ring-red-200',
+  hidden: 'bg-stone-200 text-stone-700 ring-stone-300',
 };
 
 export function prettyStatus(value: string): string {

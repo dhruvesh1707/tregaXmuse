@@ -4,6 +4,12 @@ import { HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { BULKPE_API_TOKEN, BULKPE_BASE, KYC_SALT } from "./config";
 import { assertText } from "./validate";
+import {
+  BANNED_MESSAGE,
+  hasActiveBanByFingerprint,
+  hasActiveBanByPhoneHash,
+  phoneHashFor,
+} from "./safety";
 
 export type KycStatus = "unverified" | "pending" | "verified" | "rejected";
 
@@ -115,6 +121,25 @@ export async function requestAadhaarOtpHandler(
     );
   }
 
+  // Ban enforcement: a banned account, or a phone number tied to an
+  // active ban, never gets a fresh KYC OTP. Checked before the
+  // provider call so a ban also stops OTP spend. The phone comes
+  // from the verified Auth record, falling back to the user doc.
+  const userSnap = await db.collection("users").doc(uid).get();
+  if (userSnap.data()?.banned === true) {
+    throw new HttpsError("permission-denied", BANNED_MESSAGE);
+  }
+  let phone: string | undefined;
+  try {
+    phone = (await admin.auth().getUser(uid)).phoneNumber ?? undefined;
+  } catch {
+    phone = undefined;
+  }
+  phone = phone ?? (userSnap.data()?.phone as string | undefined);
+  if (phone && (await hasActiveBanByPhoneHash(db, phoneHashFor(phone)))) {
+    throw new HttpsError("permission-denied", BANNED_MESSAGE);
+  }
+
   const out = await bulkpePost("/client/verifyAadhar", {
     aadhaar: aadhaarNumber.trim(),
   });
@@ -157,6 +182,26 @@ export async function verifyAadhaarOtpHandler(
   const refIdText = assertText(refId, "verification reference", 1, 128);
   if (typeof otp !== "string" || !/^\d{4,8}$/.test(otp.trim())) {
     throw new HttpsError("invalid-argument", "Enter the OTP you received.");
+  }
+
+  // Ban enforcement by Aadhaar fingerprint, before the provider call:
+  // an Aadhaar tied to an active ban must not verify a fresh account.
+  // The fingerprint was stored (salted hash, never the number) when
+  // the OTP was requested.
+  const dbEarly = admin.firestore();
+  const earlyKycSnap = await dbEarly.collection("kycVerifications").doc(uid).get();
+  const earlyFingerprint = earlyKycSnap.data()?.aadhaarFingerprint as
+    | string
+    | undefined;
+  const earlyUserSnap = await dbEarly.collection("users").doc(uid).get();
+  if (earlyUserSnap.data()?.banned === true) {
+    throw new HttpsError("permission-denied", BANNED_MESSAGE);
+  }
+  if (
+    earlyFingerprint &&
+    (await hasActiveBanByFingerprint(dbEarly, earlyFingerprint))
+  ) {
+    throw new HttpsError("permission-denied", BANNED_MESSAGE);
   }
 
   const out = await bulkpePost("/client/verifyAadharOtp", {

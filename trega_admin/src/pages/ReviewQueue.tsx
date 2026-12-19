@@ -4,6 +4,7 @@ import { useReviewQueue, useCategories } from '../lib/firestore';
 import type { Listing } from '../api/types';
 import DataTable from '../components/DataTable';
 import type { Column } from '../components/DataTable';
+import ReviewFlags, { LocationBadge, SellerStatsLine, SerialLine } from '../components/ReviewFlags';
 import { formatINR, formatDateTime, timeAgo, conditionLabel } from '../utils/format';
 
 const PAGE_SIZE = 20;
@@ -34,24 +35,81 @@ export default function ReviewQueue() {
             <div className="text-xs text-stone-500">
               {l.categoryName} · {conditionLabel(l.condition)}
             </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+              <LocationBadge listing={l} />
+            </div>
+            <div className="mt-0.5">
+              <SerialLine listing={l} />
+            </div>
           </div>
         </div>
       ),
+    },
+    {
+      key: 'checks',
+      header: 'Automated checks',
+      render: (l) => <ReviewFlags listing={l} compact />,
+    },
+    {
+      key: 'video',
+      header: 'Video',
+      render: (l) =>
+        l.videoUrl ? (
+          <div onClick={(e) => e.stopPropagation()} className="w-36">
+            <video
+              src={l.videoUrl}
+              poster={l.videoPosterUrl}
+              controls
+              preload="none"
+              className="aspect-video w-full rounded-lg bg-stone-900 object-contain"
+            />
+            {typeof l.videoDurationSec === 'number' && (
+              <div className="mt-0.5 text-[11px] text-stone-500">{l.videoDurationSec}s</div>
+            )}
+          </div>
+        ) : l.reviewFlags?.includes('missing_video') ? (
+          <span className="text-xs font-semibold text-orange-700">No video</span>
+        ) : (
+          <span className="text-xs text-stone-400">No video (legacy)</span>
+        ),
     },
     {
       key: 'seller',
       header: 'Seller',
       render: (l) => (
         <div>
-          <div className="font-medium">{l.seller.name}</div>
+          <div className="font-medium">
+            {l.seller.name}
+            {l.seller.banned && (
+              <span className="ml-1.5 inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-800 ring-1 ring-inset ring-red-200">
+                Banned
+              </span>
+            )}
+          </div>
           <div className="text-xs text-stone-500">KYC: {l.seller.kycStatus}</div>
+          <div className="text-xs text-stone-500">
+            <SellerStatsLine
+              ratingAvg={l.seller.ratingAvg}
+              ratingCount={l.seller.ratingCount}
+              completedSales={l.seller.completedSales}
+            />
+          </div>
         </div>
       ),
     },
     {
       key: 'price',
       header: 'Price',
-      render: (l) => <span className="font-semibold text-trega-700">{formatINR(l.price)}</span>,
+      render: (l) => (
+        <div>
+          <span className="font-semibold text-trega-700">{formatINR(l.price)}</span>
+          {l.previousPrice != null && l.previousPrice > l.price && (
+            <div className="text-xs text-stone-500">
+              was {formatINR(l.previousPrice)}
+            </div>
+          )}
+        </div>
+      ),
     },
     {
       key: 'submitted',
@@ -69,7 +127,9 @@ export default function ReviewQueue() {
       <div>
         <h1 className="text-2xl font-bold text-stone-900">Review Queue</h1>
         <p className="text-sm text-stone-500">
-          New listings must be approved before they go live in the app.
+          Listings flagged by the automated checks wait here for approval before
+          they go live in the app. Listings with no flags are older items that
+          reached the queue before automated checks shipped.
         </p>
       </div>
 

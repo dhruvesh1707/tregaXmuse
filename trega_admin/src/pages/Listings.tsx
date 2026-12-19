@@ -4,6 +4,7 @@ import { useListings, useCategories } from '../lib/firestore';
 import type { Listing } from '../api/types';
 import DataTable from '../components/DataTable';
 import type { Column } from '../components/DataTable';
+import ReviewFlags from '../components/ReviewFlags';
 import StatusBadge from '../components/StatusBadge';
 import { formatINR, timeAgo, conditionLabel } from '../utils/format';
 
@@ -61,6 +62,11 @@ export default function Listings() {
       key: 'status',
       header: 'Status',
       render: (l) => <StatusBadge value={l.status} />,
+    },
+    {
+      key: 'checks',
+      header: 'Automated checks',
+      render: (l) => <ReviewFlags listing={l} compact />,
     },
     {
       key: 'updated',

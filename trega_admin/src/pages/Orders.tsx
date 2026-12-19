@@ -1,12 +1,32 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { useOrders, updateOrder, retryShipment, fetchDispute, resolveDispute, markSettlementPaid } from '../lib/firestore';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  ATTENTION_LABELS,
+  attentionKinds,
+  fetchDispute,
+  markSettlementPaid,
+  orderStateSince,
+  resolveDispute,
+  retryShipment,
+  updateOrder,
+  useAllOrders,
+  useOrders,
+} from '../lib/firestore';
+import type { AttentionKind } from '../lib/firestore';
 import type { Dispute, Order, OrderStatus } from '../api/types';
 import DataTable from '../components/DataTable';
 import type { Column } from '../components/DataTable';
 import StatusBadge, { prettyStatus } from '../components/StatusBadge';
 import Modal from '../components/Modal';
-import { formatAddressLines, formatDateTime, formatINR, timeAgo } from '../utils/format';
+import {
+  durationSince,
+  formatAddressLines,
+  formatDateTime,
+  formatINR,
+  timeAgo,
+  timeUntil,
+} from '../utils/format';
 
 const PAGE_SIZE = 20;
 const TABS: Array<{ key: string; label: string }> = [
@@ -47,6 +67,62 @@ const DISPUTE_REASON_LABELS: Record<string, string> = {
   other: 'Something else',
 };
 
+const ATTENTION_TONES: Record<AttentionKind, string> = {
+  payment_expiring: 'bg-red-100 text-red-800 ring-red-200',
+  parcel_overdue: 'bg-amber-100 text-amber-800 ring-amber-200',
+  shipment_failed: 'bg-red-100 text-red-800 ring-red-200',
+  dispute_open: 'bg-orange-100 text-orange-800 ring-orange-200',
+  settlement_ready: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
+};
+
+/** Sort priority inside the attention queue: most urgent group first. */
+const ATTENTION_PRIORITY: Record<AttentionKind, number> = {
+  payment_expiring: 0,
+  dispute_open: 1,
+  shipment_failed: 2,
+  parcel_overdue: 3,
+  settlement_ready: 4,
+};
+
+const ATTENTION_KINDS: AttentionKind[] = [
+  'payment_expiring',
+  'parcel_overdue',
+  'shipment_failed',
+  'dispute_open',
+  'settlement_ready',
+];
+
+/** Why an order needs attention, in admin words, with the deadline or
+ * age that makes it urgent. */
+function attentionDetail(o: Order, kind: AttentionKind, nowMs: number): string {
+  switch (kind) {
+    case 'payment_expiring': {
+      const deadline =
+        o.paymentDeadline ??
+        new Date(new Date(o.createdAt).getTime() + 24 * 60 * 60 * 1000).toISOString();
+      return `Payment window closes ${timeUntil(deadline, nowMs)}`;
+    }
+    case 'parcel_overdue':
+      return o.parcelDeadline
+        ? `Parcel size due ${timeUntil(o.parcelDeadline, nowMs)}`
+        : 'Parcel size overdue';
+    case 'shipment_failed':
+      return o.shipmentStep ? `Failed at ${o.shipmentStep}` : 'Shipment creation failed';
+    case 'dispute_open':
+      return 'Delivery report open';
+    case 'settlement_ready':
+      return 'Ready to pay the seller';
+  }
+}
+
+const HISTORY_BY_LABELS: Record<string, string> = {
+  system: 'System',
+  buyer: 'Buyer',
+  seller: 'Seller',
+  admin: 'Admin',
+  courier: 'Courier',
+};
+
 const PAYMENT_TONE: Record<string, string> = {
   PENDING: 'bg-amber-100 text-amber-800 ring-amber-200',
   SUCCESS: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
@@ -56,10 +132,18 @@ const PAYMENT_TONE: Record<string, string> = {
 };
 
 export default function Orders() {
+  const [searchParams] = useSearchParams();
   const [status, setStatus] = useState('all');
   const [page, setPage] = useState(1);
-  const [search, setSearch] = useState('');
-  const [query, setQuery] = useState('');
+  const [search, setSearch] = useState(searchParams.get('order') ?? '');
+  const [query, setQuery] = useState(searchParams.get('order') ?? '');
+  const initialAttention = searchParams.get('attention');
+  const [attentionMode, setAttentionMode] = useState(initialAttention !== null);
+  const [attentionGroup, setAttentionGroup] = useState<AttentionKind | 'all'>(
+    ATTENTION_KINDS.includes(initialAttention as AttentionKind)
+      ? (initialAttention as AttentionKind)
+      : 'all',
+  );
   const [editing, setEditing] = useState<Order | null>(null);
   const [expressOnly, setExpressOnly] = useState(false);
   const [newStatus, setNewStatus] = useState<OrderStatus>('placed');
@@ -73,6 +157,47 @@ export default function Orders() {
   const [resolving, setResolving] = useState(false);
   const [paying, setPaying] = useState(false);
   const { rows, total, loading, error, refresh } = useOrders(status, page, PAGE_SIZE, query, expressOnly);
+  const allOrders = useAllOrders();
+
+  const nowMs = Date.now();
+  const attention = useMemo(() => {
+    const withKinds = allOrders.rows
+      .map((o) => ({ order: o, kinds: attentionKinds(o, nowMs) }))
+      .filter((x) => x.kinds.length > 0);
+    const counts = new Map<AttentionKind, number>();
+    for (const x of withKinds) {
+      for (const k of x.kinds) counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    const filtered = (
+      attentionGroup === 'all'
+        ? withKinds
+        : withKinds.filter((x) => x.kinds.includes(attentionGroup))
+    ).filter((x) => {
+      if (!query) return true;
+      const s = query.toLowerCase();
+      return `${x.order.listingTitle} ${x.order.buyerName} ${x.order.sellerName} ${x.order.id}`
+        .toLowerCase()
+        .includes(s);
+    });
+    filtered.sort((a, b) => {
+      const pa = Math.min(...a.kinds.map((k) => ATTENTION_PRIORITY[k]));
+      const pb = Math.min(...b.kinds.map((k) => ATTENTION_PRIORITY[k]));
+      if (pa !== pb) return pa - pb;
+      if (pa === 0) {
+        const da = a.order.paymentDeadline ?? a.order.createdAt;
+        const db = b.order.paymentDeadline ?? b.order.createdAt;
+        return da.localeCompare(db);
+      }
+      return orderStateSince(a.order).localeCompare(orderStateSince(b.order));
+    });
+    return { withKinds, counts, filtered };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allOrders.rows, attentionGroup, query]);
+
+  const attentionPageRows = attention.filtered
+    .slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+    .map((x) => x.order);
+  const kindsByOrderId = new Map(attention.withKinds.map((x) => [x.order.id, x.kinds]));
 
   const editingId = editing?.id;
   useEffect(() => {
@@ -107,6 +232,7 @@ export default function Orders() {
       await updateOrder(editing.id, newStatus, trackingNote.trim());
       setEditing(null);
       refresh();
+      allOrders.refresh();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Update failed.');
     } finally {
@@ -121,6 +247,7 @@ export default function Orders() {
       await retryShipment(editing.id);
       setEditing(null);
       refresh();
+      allOrders.refresh();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Retry failed.');
     } finally {
@@ -140,6 +267,7 @@ export default function Orders() {
       );
       setEditing(null);
       refresh();
+      allOrders.refresh();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Resolution failed.');
     } finally {
@@ -154,6 +282,7 @@ export default function Orders() {
       await markSettlementPaid(editing.id, settlementReference.trim());
       setEditing(null);
       refresh();
+      allOrders.refresh();
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Update failed.');
     } finally {
@@ -234,6 +363,42 @@ export default function Orders() {
       </span>
     ) },
     {
+      key: 'age',
+      header: 'Time in state',
+      render: (o) => {
+        const since = orderStateSince(o);
+        return (
+          <span title={`In this state since ${formatDateTime(since)}`} className="text-stone-600">
+            {durationSince(since, nowMs)}
+          </span>
+        );
+      },
+    },
+    ...(attentionMode
+      ? [
+          {
+            key: 'attention',
+            header: 'Needs attention',
+            render: (o: Order) => (
+              <div className="space-y-1">
+                {(kindsByOrderId.get(o.id) ?? []).map((k) => (
+                  <div key={k}>
+                    <span
+                      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${ATTENTION_TONES[k]}`}
+                    >
+                      {ATTENTION_LABELS[k]}
+                    </span>
+                    <div className="mt-0.5 text-[11px] text-stone-500">
+                      {attentionDetail(o, k, nowMs)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ),
+          } as Column<Order>,
+        ]
+      : []),
+    {
       key: 'actions',
       header: '',
       render: (o) => (
@@ -260,6 +425,7 @@ export default function Orders() {
     parcelParts.push(`${editing.lengthCm} x ${editing.breadthCm} x ${editing.heightCm} cm`);
   }
   const parcelSummary = parcelParts.length > 0 ? parcelParts.join(' · ') : null;
+  const fees = editing?.fees;
 
   return (
     <div className="space-y-5">
@@ -302,7 +468,67 @@ export default function Orders() {
         >
           ⚡ Express only
         </button>
+        <button
+          onClick={() => {
+            setAttentionMode((v) => !v);
+            setPage(1);
+          }}
+          className={`rounded-full px-4 py-1.5 text-sm font-medium transition-colors ${
+            attentionMode
+              ? 'bg-red-600 text-white'
+              : 'bg-white text-stone-600 ring-1 ring-stone-300 hover:bg-stone-100'
+          }`}
+        >
+          Needs attention
+          {attention.withKinds.length > 0 ? ` (${attention.withKinds.length})` : ''}
+        </button>
       </div>
+
+      {attentionMode && (
+        <div className="space-y-2">
+          {allOrders.error && (
+            <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+              {allOrders.error}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => {
+                setAttentionGroup('all');
+                setPage(1);
+              }}
+              className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                attentionGroup === 'all'
+                  ? 'bg-stone-800 text-white'
+                  : 'bg-white text-stone-600 ring-1 ring-stone-300 hover:bg-stone-100'
+              }`}
+            >
+              All attention ({attention.withKinds.length})
+            </button>
+            {ATTENTION_KINDS.map((k) => (
+              <button
+                key={k}
+                onClick={() => {
+                  setAttentionGroup(k);
+                  setPage(1);
+                }}
+                className={`rounded-full px-3 py-1 text-xs font-semibold ring-1 ring-inset transition-colors ${
+                  attentionGroup === k
+                    ? 'bg-stone-800 text-white ring-stone-800'
+                    : `${ATTENTION_TONES[k]} hover:opacity-80`
+                }`}
+              >
+                {ATTENTION_LABELS[k]} ({attention.counts.get(k) ?? 0})
+              </button>
+            ))}
+          </div>
+          <p className="text-xs text-stone-500">
+            Grouped across all orders, most urgent first. Payment windows
+            closing within 6 hours, parcels past their deadline, failed
+            shipments, open disputes, and settlements ready to pay.
+          </p>
+        </div>
+      )}
 
       <form
         onSubmit={(e) => {
@@ -328,15 +554,20 @@ export default function Orders() {
 
       <DataTable
         columns={columns}
-        rows={rows}
+        rows={attentionMode ? attentionPageRows : rows}
         keyOf={(o) => o.id}
-        loading={loading}
-        emptyMessage="No orders found."
+        loading={attentionMode ? allOrders.loading : loading}
+        emptyMessage={
+          attentionMode ? 'Nothing needs attention right now.' : 'No orders found.'
+        }
         onRowClick={openEdit}
         pagination={{
           page,
-          totalPages: Math.max(1, Math.ceil(total / PAGE_SIZE)),
-          total,
+          totalPages: Math.max(
+            1,
+            Math.ceil((attentionMode ? attention.filtered.length : total) / PAGE_SIZE),
+          ),
+          total: attentionMode ? attention.filtered.length : total,
           onPage: setPage,
         }}
       />
@@ -345,10 +576,31 @@ export default function Orders() {
         <Modal title={`Order #${editing.id.slice(0, 8)}`} onClose={() => setEditing(null)}>
           <form onSubmit={save} className="space-y-4">
             <div className="rounded-lg bg-stone-50 p-3 text-sm">
-              <div className="font-medium text-stone-900">{editing.listingTitle}</div>
+              <div className="font-medium text-stone-900">
+                {editing.listingTitle}{' '}
+                <Link
+                  to={`/listings/${editing.listingId}`}
+                  className="text-xs font-semibold text-trega-700 underline hover:text-trega-800"
+                >
+                  View listing
+                </Link>
+              </div>
               <div className="text-xs text-stone-500">
                 {editing.buyerName} → {editing.sellerName} · {formatINR(editing.amount)}
               </div>
+              <div className="mt-1 text-xs text-stone-500">
+                Placed {formatDateTime(editing.createdAt)} · In current state for{' '}
+                {durationSince(orderStateSince(editing), nowMs)}
+                {editing.paymentStatus === 'PENDING' && editing.paymentDeadline
+                  ? ` · Payment window closes ${timeUntil(editing.paymentDeadline, nowMs)}`
+                  : ''}
+                {editing.paidAt ? ` · Paid ${formatDateTime(editing.paidAt)}` : ''}
+              </div>
+              {editing.status === 'cancelled' && editing.cancelReason && (
+                <div className="mt-1 text-xs font-medium text-red-700">
+                  Cancelled: {prettyStatus(editing.cancelReason)}
+                </div>
+              )}
               <div className="mt-1 text-xs text-stone-500">
                 Payment: <StatusBadge value={editing.paymentStatus.toLowerCase()} />{' '}
                 <span className="text-stone-400">(set by the Cashfree webhook)</span>
@@ -360,6 +612,83 @@ export default function Orders() {
                   </span>
                 ) : (
                   <span className="text-stone-500">Delivery: Standard</span>
+                )}
+              </div>
+              <div className="mt-3 border-t border-stone-200 pt-3">
+                <div className="mb-1 text-xs font-semibold text-stone-700">
+                  Money breakdown
+                </div>
+                {fees || editing.buyerTotal != null ? (
+                  <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-stone-600">
+                    <div className="flex justify-between gap-2">
+                      <dt>Agreed price</dt>
+                      <dd className="font-medium text-stone-900">{formatINR(editing.amount)}</dd>
+                    </div>
+                    {fees?.buyerFee != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>Buyer fee{fees.buyerPct != null ? ` (${fees.buyerPct}%)` : ''}</dt>
+                        <dd>{formatINR(fees.buyerFee)}</dd>
+                      </div>
+                    )}
+                    {fees?.buyerFeeGst != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>Buyer fee GST</dt>
+                        <dd>{formatINR(fees.buyerFeeGst)}</dd>
+                      </div>
+                    )}
+                    {fees?.deliveryBuyerShare != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>Delivery (buyer share)</dt>
+                        <dd>{formatINR(fees.deliveryBuyerShare)}</dd>
+                      </div>
+                    )}
+                    {editing.buyerTotal != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="font-semibold text-stone-800">Buyer total</dt>
+                        <dd className="font-semibold text-stone-900">{formatINR(editing.buyerTotal)}</dd>
+                      </div>
+                    )}
+                    {fees?.sellerCommission != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>Seller commission{fees.sellerPct != null ? ` (${fees.sellerPct}%)` : ''}</dt>
+                        <dd>{formatINR(fees.sellerCommission)}</dd>
+                      </div>
+                    )}
+                    {fees?.sellerCommissionGst != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>Commission GST</dt>
+                        <dd>{formatINR(fees.sellerCommissionGst)}</dd>
+                      </div>
+                    )}
+                    {fees?.deliverySellerShare != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>Delivery (seller share)</dt>
+                        <dd>{formatINR(fees.deliverySellerShare)}</dd>
+                      </div>
+                    )}
+                    {fees?.tds != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt>TDS</dt>
+                        <dd>{formatINR(fees.tds)}</dd>
+                      </div>
+                    )}
+                    {editing.sellerPayout != null && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="font-semibold text-stone-800">Seller payout</dt>
+                        <dd className="font-semibold text-stone-900">{formatINR(editing.sellerPayout)}</dd>
+                      </div>
+                    )}
+                    {fees?.promoActive && (
+                      <div className="col-span-2 text-stone-400">
+                        Promo pricing was active at checkout.
+                      </div>
+                    )}
+                  </dl>
+                ) : (
+                  <div className="text-xs text-stone-400">
+                    Fee breakdown is recorded at checkout. This order has not
+                    reached checkout yet.
+                  </div>
                 )}
               </div>
               <div className="mt-3 grid gap-3 border-t border-stone-200 pt-3 sm:grid-cols-2">
@@ -474,6 +803,58 @@ export default function Orders() {
                   </div>
                 )}
               </div>
+              {(editing.courierDeliveredAt || editing.deliveredAt || editing.status === 'delivered') && (
+                <div className="mt-3 border-t border-stone-200 pt-3">
+                  <div className="mb-1 text-xs font-semibold text-stone-700">
+                    Delivery proof
+                  </div>
+                  <div className="text-xs leading-relaxed text-stone-600">
+                    {editing.courierDeliveredAt && (
+                      <div>Courier marked delivered: {formatDateTime(editing.courierDeliveredAt)}</div>
+                    )}
+                    {editing.buyerConfirmedAt ? (
+                      <div>Buyer confirmed receipt: {formatDateTime(editing.buyerConfirmedAt)}</div>
+                    ) : editing.courierDeliveredAt && !editing.deliveredAt ? (
+                      <div>
+                        Buyer has not confirmed yet. Auto-confirms{' '}
+                        {formatDateTime(
+                          new Date(
+                            new Date(editing.courierDeliveredAt).getTime() + 48 * 60 * 60 * 1000,
+                          ).toISOString(),
+                        )}{' '}
+                        ({timeUntil(
+                          new Date(
+                            new Date(editing.courierDeliveredAt).getTime() + 48 * 60 * 60 * 1000,
+                          ).toISOString(),
+                          nowMs,
+                        )})
+                        .
+                      </div>
+                    ) : null}
+                    {editing.deliveryProof && (
+                      <div>
+                        Proof: {prettyStatus(editing.deliveryProof)}
+                      </div>
+                    )}
+                    {editing.deliveredAt && (
+                      <div>
+                        Support window started {formatDateTime(editing.deliveredAt)}, ends{' '}
+                        {formatDateTime(
+                          new Date(
+                            new Date(editing.deliveredAt).getTime() + 72 * 60 * 60 * 1000,
+                          ).toISOString(),
+                        )}
+                        .
+                      </div>
+                    )}
+                    {!editing.courierDeliveredAt && editing.deliveredAt && (
+                      <div className="text-stone-400">
+                        Delivered before delivery-confirmation tracking shipped.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
               {editing.paymentStatus === 'SUCCESS' && (
                 <div className="mt-3 border-t border-stone-200 pt-3">
                   <div className="mb-1 text-xs font-semibold text-stone-700">
@@ -610,6 +991,36 @@ export default function Orders() {
                   )}
                 </div>
               )}
+              <div className="mt-3 border-t border-stone-200 pt-3">
+                <div className="mb-2 text-xs font-semibold text-stone-700">
+                  Status history
+                </div>
+                {editing.statusHistory && editing.statusHistory.length > 0 ? (
+                  <ol className="space-y-2">
+                    {editing.statusHistory.map((h, i) => (
+                      <li key={i} className="flex gap-2.5 text-xs">
+                        <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-trega-500" />
+                        <div className="min-w-0">
+                          <span className="font-semibold text-stone-900">
+                            {prettyStatus(h.status)}
+                          </span>{' '}
+                          <span className="text-stone-500">
+                            {h.at ? formatDateTime(h.at) : ''} ·{' '}
+                            {HISTORY_BY_LABELS[h.by] ?? h.by}
+                          </span>
+                          {h.note && <div className="text-stone-600">{h.note}</div>}
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <div className="text-xs text-stone-400">
+                    No status history recorded for this order. It was placed
+                    before history tracking shipped; the timestamps above are
+                    the record.
+                  </div>
+                )}
+              </div>
             </div>
 
             <div>

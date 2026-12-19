@@ -62,8 +62,66 @@ class _NotificationsScreenState
         return PhosphorIconsRegular.package;
       case 'listing':
         return PhosphorIconsRegular.sealCheck;
+      case 'listing_review':
+        return PhosphorIconsRegular.sealCheck;
+      case 'price_drop':
+        return PhosphorIconsRegular.trendUp;
+      case 'saved_search_match':
+        return PhosphorIconsRegular.magnifyingGlass;
+      case 'rating_received':
+        return PhosphorIconsRegular.star;
+      case 'delivery_confirm_needed':
+        return PhosphorIconsRegular.checkCircle;
+      case 'delivery_confirmed':
+        return PhosphorIconsRegular.checkCircle;
+      case 'support_window_ending':
+        return PhosphorIconsRegular.warningCircle;
+      case 'settlement_eligible':
+        return PhosphorIconsRegular.wallet;
+      case 'shipment_booked':
+        return PhosphorIconsRegular.package;
+      case 'parcel_info_received':
+        return PhosphorIconsRegular.package;
+      case 'picked_up':
+        return PhosphorIconsRegular.truck;
+      case 'out_for_delivery':
+        return PhosphorIconsRegular.truck;
       default:
         return PhosphorIconsRegular.bell;
+    }
+  }
+
+  /// Short category label shown above the notification body, so a
+  /// price drop and a delivery update never read the same at a
+  /// glance. Null for types whose title already says it all.
+  String? _labelForType(String type) {
+    switch (type) {
+      case 'price_drop':
+        return 'Price drop';
+      case 'saved_search_match':
+        return 'Saved search match';
+      case 'rating_received':
+        return 'New rating';
+      case 'delivery_confirm_needed':
+        return 'Confirm delivery';
+      case 'delivery_confirmed':
+        return 'Delivery confirmed';
+      case 'support_window_ending':
+        return 'Support window ending';
+      case 'settlement_eligible':
+        return 'Payout ready';
+      case 'shipment_booked':
+        return 'Shipment booked';
+      case 'parcel_info_received':
+        return 'Parcel details received';
+      case 'picked_up':
+        return 'Picked up';
+      case 'out_for_delivery':
+        return 'Out for delivery';
+      case 'listing_review':
+        return 'Listing review';
+      default:
+        return null;
     }
   }
 
@@ -203,7 +261,7 @@ class _NotificationsScreenState
                               ),
                             ),
                             subtitle: Text(
-                              '${n.body}${time.isEmpty ? '' : '\n$time'}',
+                              '${_labelForType(n.type) == null ? '' : '${_labelForType(n.type)} · '}${n.body}${time.isEmpty ? '' : '\n$time'}',
                               style: Theme.of(context)
                                   .textTheme
                                   .bodyMedium

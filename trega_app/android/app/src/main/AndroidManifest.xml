@@ -12,6 +12,15 @@
          desktops and XR devices. Mark it optional: the app stays
          portrait, Play just stops filtering devices. -->
     <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
+    <!-- Pickup location capture (sell flow): precise GPS fix so the
+         courier reaches the right pickup point. Requested at runtime
+         only when the seller taps "Use my location", after an in-app
+         explanation. The hardware feature stays optional so devices
+         without GPS can still install and use manual entry. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <application
         android:label="trega"
         android:name="${applicationName}"

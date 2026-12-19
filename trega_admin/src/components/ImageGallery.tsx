@@ -34,7 +34,9 @@ export default function ImageGallery({
       {current.type === 'video' ? (
         <video
           src={current.url}
+          poster={current.poster}
           controls
+          preload="metadata"
           onClick={(e) => e.stopPropagation()}
           className={large ? 'max-h-[80vh] w-auto' : 'h-full w-full object-contain'}
         />
@@ -63,9 +65,18 @@ export default function ImageGallery({
               }`}
             >
               {m.type === 'video' ? (
-                <span className="flex h-full w-full items-center justify-center text-xl text-white">
-                  ▶
-                </span>
+                m.poster ? (
+                  <>
+                    <img src={m.poster} alt="" className="h-full w-full object-cover" />
+                    <span className="absolute inset-0 flex items-center justify-center text-xl text-white drop-shadow">
+                      ▶
+                    </span>
+                  </>
+                ) : (
+                  <span className="flex h-full w-full items-center justify-center text-xl text-white">
+                    ▶
+                  </span>
+                )
               ) : (
                 <img src={m.url} alt={`${title} ${i + 1}`} className="h-full w-full object-cover" />
               )}

@@ -1,4 +1,3 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
 import 'package:flutter/services.dart';
@@ -21,6 +20,8 @@ import '../../../core/widgets/glass_dialog.dart';
 import '../../../core/widgets/motion.dart';
 import '../../../core/utils/format.dart';
 import '../../../core/widgets/trega_button.dart';
+import '../../listing_detail/widgets/listing_distance.dart';
+import '../../../core/widgets/trega_network_image.dart';
 import '../../orders/screens/orders_screen.dart';
 
 /// Arguments for [CheckoutScreen].
@@ -68,6 +69,14 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
   bool _confirmingPayment = false;
   bool _prefilled = false;
   bool _expressSelected = true;
+
+  // Express distance check (opt-in, tap only): the buyer's current
+  // location against the listing's rounded pickup coordinates.
+  // Null until the buyer asks; city matching stays the default.
+  double? _buyerLat;
+  double? _buyerLng;
+  bool _locating = false;
+  String? _locationError;
 
   @override
   void dispose() {
@@ -142,12 +151,20 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
         .first;
     final expressConfig = ref.read(expressConfigProvider).valueOrNull ??
         ExpressDeliveryConfig.defaults;
+    // Express eligibility: city match as before, or within 50 km
+    // when the buyer shared a location and the listing carries
+    // pickup coordinates. The server re-validates before honoring
+    // express, so the client can never force it.
+    final distanceKm = listing == null ? null : _distanceKm(listing);
     final express = listing != null &&
         _expressSelected &&
-        expressConfig.isOrderEligible(
-          listingCity: listing.city,
-          buyerCity: address['city']!,
-        );
+        (expressConfig.isOrderEligible(
+              listingCity: listing.city,
+              buyerCity: address['city']!,
+            ) ||
+            (expressConfig.isCityEligible(listing.city) &&
+                distanceKm != null &&
+                distanceKm <= 50));
     setState(() {
       _placing = true;
       _error = null;
@@ -159,6 +176,8 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                 customerPhone: address['phone']!,
                 deliveryAddress: address,
                 deliveryType: express ? 'express' : 'standard',
+                buyerLat: _buyerLat,
+                buyerLng: _buyerLng,
               );
       if (!mounted) return;
       final sessionId = result['paymentSessionId'] as String?;
@@ -385,7 +404,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                       listing.product.imageUrls.isNotEmpty)
                     ClipRRect(
                       borderRadius: BorderRadius.circular(16),
-                      child: CachedNetworkImage(
+                      child: TregaNetworkImage(
                         imageUrl: listing.product.imageUrls.first,
                         width: 72,
                         height: 72,
@@ -773,9 +792,48 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
     );
   }
 
-  /// Delivery-speed selector. Express is offered only when the listing's
-  /// city is express-eligible AND the buyer's typed city matches it,
-  /// anything else would be a promise we can't keep.
+  /// Distance from the buyer fix to the listing pickup point, in
+  /// km, or null when either side has no coordinates.
+  double? _distanceKm(Listing listing) {
+    final lat = _buyerLat;
+    final lng = _buyerLng;
+    final pLat = listing.pickupLatApprox;
+    final pLng = listing.pickupLngApprox;
+    if (lat == null || lng == null || pLat == null || pLng == null) {
+      return null;
+    }
+    return distanceKmBetween(lat, lng, pLat, pLng);
+  }
+
+  /// Opt-in location capture for the Express distance check.
+  /// Failures render inline; checkout itself never blocks on this.
+  Future<void> _checkDistance() async {
+    if (_locating) return;
+    setState(() {
+      _locating = true;
+      _locationError = null;
+    });
+    final result = await captureBestFix();
+    if (!mounted) return;
+    if (!result.ok) {
+      setState(() {
+        _locating = false;
+        _locationError = result.error;
+      });
+      return;
+    }
+    setState(() {
+      _locating = false;
+      _buyerLat = result.lat;
+      _buyerLng = result.lng;
+    });
+  }
+
+  /// Delivery-speed selector. Express is offered when the listing's
+  /// city is express-eligible AND either the buyer's typed city
+  /// matches it (the original rule) or the buyer is within 50 km
+  /// by shared location. Anything else would be a promise we
+  /// can't keep; the server confirms eligibility at payment.
   Widget _buildDeliveryOptions(
     BuildContext context, {
     required Listing? listing,
@@ -785,11 +843,17 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
     if (listing == null) return const SizedBox.shrink();
     final textTheme = Theme.of(context).textTheme;
     final listingEligible = config.isCityEligible(listing.city);
-    final orderEligible = listingEligible &&
+    final cityEligible = listingEligible &&
         config.isOrderEligible(
           listingCity: listing.city,
           buyerCity: buyerCity,
         );
+    final distanceKm = _distanceKm(listing);
+    final distanceEligible =
+        listingEligible && distanceKm != null && distanceKm <= 50;
+    final orderEligible = cityEligible || distanceEligible;
+    final hasPickupCoords = listing.pickupLatApprox != null &&
+        listing.pickupLngApprox != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -802,7 +866,11 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
             icon: PhosphorIconsRegular.truck,
             title: 'Express delivery',
             subtitle: orderEligible
-                ? 'Arrives ${config.deliveryDayLabel(DateTime.now())}'
+                ? (distanceEligible && !cityEligible
+                    ? 'Arrives ${config.deliveryDayLabel(DateTime.now())}. '
+                        'You are ${distanceBucketLabel(distanceKm!).toLowerCase()} '
+                        'from the seller.'
+                    : 'Arrives ${config.deliveryDayLabel(DateTime.now())}')
                 : buyerCity.trim().isEmpty
                     ? 'Enter your city above to check eligibility'
                     : 'Only available for deliveries within ${listing.city}',
@@ -811,6 +879,51 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                 : null,
           ),
           const SizedBox(height: 8),
+          if (hasPickupCoords && !cityEligible) ...[
+            if (distanceKm == null)
+              TregaButton(
+                label: _locating
+                    ? 'Checking your distance...'
+                    : 'Use my location to check Express distance',
+                icon: PhosphorIconsRegular.mapPin,
+                secondary: true,
+                onPressed: _locating ? null : _checkDistance,
+              )
+            else
+              Text(
+                distanceEligible
+                    ? 'Express range confirmed by distance. Final '
+                        'eligibility is confirmed at payment.'
+                    : 'You are ${distanceBucketLabel(distanceKm).toLowerCase()} '
+                        'from the seller, outside the 50 km Express range.',
+                style: textTheme.bodySmall?.copyWith(
+                  color: distanceEligible
+                      ? AppColors.success
+                      : AppColors.textSecondary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            if (_locationError != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: AppColors.error.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Text(
+                  _locationError!,
+                  style: textTheme.bodySmall?.copyWith(
+                    color: AppColors.error,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+          ],
         ],
         _DeliveryOptionTile(
           selected: !orderEligible || !_expressSelected,

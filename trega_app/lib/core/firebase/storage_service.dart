@@ -9,6 +9,10 @@ import 'package:image_picker/image_picker.dart';
 /// Paths (see `storage.rules`):
 /// - `listingMedia/{listingId}/{timestamp}_{index}.jpg`, listing photos,
 ///   publicly readable once the listing is live.
+/// - `listingMedia/{listingId}/video_{timestamp}.mp4`, the mandatory
+///   product video (compressed to 720p on the seller's phone).
+/// - `listingMedia/{listingId}/video_poster_{timestamp}.jpg`, the
+///   video's poster frame, shown before playback.
 /// - `avatars/{uid}.jpg`, user profile photos.
 /// - `disputeEvidence/{orderId}/{timestamp}_{index}.jpg`, delivery-report
 ///   evidence photos, readable only by the order's buyer, seller and
@@ -29,7 +33,10 @@ class StorageService {
   /// are immutable (timestamped names, never overwritten), so they
   /// carry a 1-year cache header and repeat loads skip the network.
   Future<List<String>> uploadListingImages(
-      String listingId, List<XFile> images,) async {
+    String listingId,
+    List<XFile> images, {
+    void Function(double progress)? onProgress,
+  }) async {
     const maxConcurrent = 3;
     final urls = <String>[];
     for (var start = 0; start < images.length; start += maxConcurrent) {
@@ -39,8 +46,56 @@ class StorageService {
           _uploadOneListingImage(listingId, images[i], i),
       ]);
       urls.addAll(chunk);
+      onProgress?.call(urls.length / images.length);
     }
     return urls;
+  }
+
+  /// Uploads the product video and returns its download URL.
+  ///
+  /// [onProgress] receives 0..1 from the upload task's snapshot
+  /// events, so the sell flow can show a real progress bar instead
+  /// of a spinner. The file is immutable (timestamped name), so it
+  /// carries the same 1-year cache header as photos.
+  Future<String> uploadListingVideo(
+    String listingId,
+    File video, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final ref = _storage.ref().child(
+        'listingMedia/$listingId/video_${DateTime.now().millisecondsSinceEpoch}.mp4',);
+    final task = ref.putFile(
+      video,
+      SettableMetadata(
+        contentType: 'video/mp4',
+        cacheControl: 'public, max-age=31536000',
+      ),
+    );
+    if (onProgress != null) {
+      task.snapshotEvents.listen((snapshot) {
+        final total = snapshot.totalBytes;
+        if (total > 0) {
+          onProgress((snapshot.bytesTransferred / total).clamp(0.0, 1.0));
+        }
+      });
+    }
+    await task;
+    return ref.getDownloadURL();
+  }
+
+  /// Uploads the video poster frame and returns its download URL.
+  Future<String> uploadListingVideoPoster(
+      String listingId, File poster,) async {
+    final ref = _storage.ref().child(
+        'listingMedia/$listingId/video_poster_${DateTime.now().millisecondsSinceEpoch}.jpg',);
+    await ref.putFile(
+      poster,
+      SettableMetadata(
+        contentType: 'image/jpeg',
+        cacheControl: 'public, max-age=31536000',
+      ),
+    );
+    return ref.getDownloadURL();
   }
 
   /// Uploads one listing photo and returns its download URL.

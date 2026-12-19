@@ -1,4 +1,3 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +11,8 @@ import '../utils/format.dart';
 import 'condition_badge.dart';
 import 'express_widgets.dart';
 import 'motion.dart';
+import 'price_drop_pill.dart';
+import 'trega_network_image.dart';
 
 /// Card used in home feed, search results, category and wishlist grids.
 ///
@@ -47,6 +48,14 @@ class ProductCard extends ConsumerWidget {
     final expressConfig = ref.watch(expressConfigProvider).valueOrNull ??
         ExpressDeliveryConfig.defaults;
     final expressEligible = expressConfig.isCityEligible(listing.city);
+    // W3 price-drop + location label additions. Image loading above
+    // and below this block is untouched (coordinator merges the iOS
+    // photo fix into this file separately).
+    final dropped = hasPriceDrop(
+      price: listing.price,
+      previousPrice: listing.previousPrice,
+    );
+    final city = listing.city.trim();
     // Tactile press: the whole card dips slightly on touch-down, like an
     // iOS collection cell. Tap handling comes from the card's InkWell.
     return PressScale(
@@ -78,7 +87,7 @@ class ProductCard extends ConsumerWidget {
                         if (product.imageUrls.isNotEmpty)
                           Hero(
                             tag: 'listing-photo-${listing.id}',
-                            child: CachedNetworkImage(
+                            child: TregaNetworkImage(
                               imageUrl: product.imageUrls.first,
                               fit: BoxFit.cover,
                               // Decode at card size, not full camera
@@ -132,6 +141,15 @@ class ProductCard extends ConsumerWidget {
                             left: 8,
                             child: ExpressBadge(),
                           ),
+                        if (dropped)
+                          Positioned(
+                            bottom: 8,
+                            right: 8,
+                            child: PriceDropPill(
+                              price: listing.price,
+                              previousPrice: listing.previousPrice!,
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -148,17 +166,45 @@ class ProductCard extends ConsumerWidget {
                         style: Theme.of(context).textTheme.titleSmall,
                       ),
                       const SizedBox(height: 4),
-                      Text(
-                        formatINR(listing.price),
-                        style:
-                            Theme.of(context).textTheme.titleMedium?.copyWith(
+                      Row(
+                        children: [
+                          Text(
+                            formatINR(listing.price),
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(
                                   color: AppColors.primary,
                                   fontWeight: FontWeight.w800,
                                 ),
+                          ),
+                          if (dropped) ...[
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                formatINR(listing.previousPrice!),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      decoration:
+                                          TextDecoration.lineThrough,
+                                      color: AppColors.textSecondary,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        timeAgo(listing.createdAt),
+                        city.isEmpty
+                            ? timeAgo(listing.createdAt)
+                            : '$city · ${timeAgo(listing.createdAt)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ],

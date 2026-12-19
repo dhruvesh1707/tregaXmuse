@@ -65,6 +65,42 @@ class Listing {
   /// Drives Trega Express eligibility (badge on cards, banner on detail).
   /// Empty for listings published before this field existed.
   final String city;
+
+  /// Price before the seller's last price edit, for price-drop
+  /// display. Null until the price is edited once. Server-written by
+  /// the `editListingPrice` callable.
+  final double? previousPrice;
+
+  /// When the price last changed. Server-written on price edits.
+  final DateTime? priceUpdatedAt;
+
+  /// One 64-bit dHash per photo as 16-char hex, computed on the
+  /// seller's phone at publish. The server compares these across
+  /// sellers to catch reused photos. Empty on older listings.
+  final List<String> photoHashes;
+
+  /// Server-written review flags (`duplicate_photo`,
+  /// `duplicate_serial`, `new_seller_high_value`,
+  /// `price_below_market`, `missing_video`, `location_unverified`).
+  /// Empty when the listing passed every check.
+  final List<String> reviewFlags;
+
+  /// Masked serial or IMEI for display, last 4 characters only
+  /// ("....1234"). The full value lives in `private/details` and is
+  /// never on the public listing doc. Null for categories that do
+  /// not capture a serial.
+  final String? serialMasked;
+
+  /// Pickup coordinates rounded to 2 decimal places (about a 1 km
+  /// grid), safe to show publicly. Used for buyer distance buckets
+  /// and Express range checks. Null when the seller used manual
+  /// address entry. The precise point stays in `private/details`.
+  final double? pickupLatApprox;
+  final double? pickupLngApprox;
+
+  /// True when the pickup point came from a GPS fix, false for
+  /// manual address entry.
+  final bool locationVerified;
   /// Packed parcel size for courier shipping, captured in the sell
   /// flow (prefilled from category defaults, editable by the seller).
   /// Null for listings published before parcel capture shipped; the
@@ -88,6 +124,14 @@ class Listing {
     this.status = ListingStatus.live,
     this.acceptedBidId,
     this.city = '',
+    this.previousPrice,
+    this.priceUpdatedAt,
+    this.photoHashes = const [],
+    this.reviewFlags = const [],
+    this.serialMasked,
+    this.pickupLatApprox,
+    this.pickupLngApprox,
+    this.locationVerified = false,
     this.weightKg,
     this.lengthCm,
     this.breadthCm,
@@ -108,6 +152,20 @@ class Listing {
       biddingEnabled: json['bidding_enabled'] as bool? ?? false,
       status: ListingStatusLabel.fromJson(json['status'] as String? ?? ''),
       city: json['city'] as String? ?? '',
+      previousPrice: (json['previous_price'] as num?)?.toDouble(),
+      priceUpdatedAt: json['price_updated_at'] == null
+          ? null
+          : DateTime.tryParse(json['price_updated_at'] as String),
+      photoHashes: (json['photo_hashes'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      reviewFlags: (json['review_flags'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList(),
+      serialMasked: json['serial_masked'] as String?,
+      pickupLatApprox: (json['pickup_lat_approx'] as num?)?.toDouble(),
+      pickupLngApprox: (json['pickup_lng_approx'] as num?)?.toDouble(),
+      locationVerified: json['location_verified'] as bool? ?? false,
       createdAt: DateTime.parse(json['created_at'] as String),
       viewsCount: json['views_count'] as int? ?? 0,
       likesCount: json['likes_count'] as int? ?? 0,
@@ -125,6 +183,14 @@ class Listing {
       'bidding_enabled': biddingEnabled,
       'status': status.name,
       'city': city,
+      'previous_price': previousPrice,
+      'price_updated_at': priceUpdatedAt?.toIso8601String(),
+      'photo_hashes': photoHashes,
+      'review_flags': reviewFlags,
+      'serial_masked': serialMasked,
+      'pickup_lat_approx': pickupLatApprox,
+      'pickup_lng_approx': pickupLngApprox,
+      'location_verified': locationVerified,
       'created_at': createdAt.toIso8601String(),
       'views_count': viewsCount,
       'likes_count': likesCount,
@@ -138,6 +204,14 @@ class Listing {
       ListingStatus? status,
       String? acceptedBidId,
       String? city,
+      double? previousPrice,
+      DateTime? priceUpdatedAt,
+      List<String>? photoHashes,
+      List<String>? reviewFlags,
+      String? serialMasked,
+      double? pickupLatApprox,
+      double? pickupLngApprox,
+      bool? locationVerified,
       double? weightKg,
       double? lengthCm,
       double? breadthCm,
@@ -152,6 +226,14 @@ class Listing {
       status: status ?? this.status,
       acceptedBidId: acceptedBidId ?? this.acceptedBidId,
       city: city ?? this.city,
+      previousPrice: previousPrice ?? this.previousPrice,
+      priceUpdatedAt: priceUpdatedAt ?? this.priceUpdatedAt,
+      photoHashes: photoHashes ?? this.photoHashes,
+      reviewFlags: reviewFlags ?? this.reviewFlags,
+      serialMasked: serialMasked ?? this.serialMasked,
+      pickupLatApprox: pickupLatApprox ?? this.pickupLatApprox,
+      pickupLngApprox: pickupLngApprox ?? this.pickupLngApprox,
+      locationVerified: locationVerified ?? this.locationVerified,
       weightKg: weightKg ?? this.weightKg,
       lengthCm: lengthCm ?? this.lengthCm,
       breadthCm: breadthCm ?? this.breadthCm,
@@ -197,6 +279,8 @@ extension ListingFirestore on Listing {
             ConditionLabel.fromWire(data['condition'] as String? ?? ''),
         imageUrls: firestoreStringList(data['photos']),
         videoUrl: data['videoUrl'] as String?,
+        videoPosterUrl: data['videoPosterUrl'] as String?,
+        videoDurationSec: (data['videoDurationSec'] as num?)?.toInt(),
         specs: (data['specs'] as Map<String, dynamic>? ?? const {})
             .map((k, v) => MapEntry(k, v.toString())),
       ),
@@ -211,6 +295,16 @@ extension ListingFirestore on Listing {
       status: ListingStatusLabel.fromWire(data['status'] as String? ?? ''),
       acceptedBidId: data['acceptedBidId'] as String?,
       city: data['city'] as String? ?? '',
+      previousPrice: (data['previousPrice'] as num?)?.toDouble(),
+      priceUpdatedAt: data['priceUpdatedAt'] == null
+          ? null
+          : firestoreDate(data['priceUpdatedAt']),
+      photoHashes: firestoreStringList(data['photoHashes']),
+      reviewFlags: firestoreStringList(data['reviewFlags']),
+      serialMasked: data['serialMasked'] as String?,
+      pickupLatApprox: (data['pickupLatApprox'] as num?)?.toDouble(),
+      pickupLngApprox: (data['pickupLngApprox'] as num?)?.toDouble(),
+      locationVerified: data['locationVerified'] as bool? ?? false,
       weightKg: (data['weightKg'] as num?)?.toDouble(),
       lengthCm: (data['lengthCm'] as num?)?.toDouble(),
       breadthCm: (data['breadthCm'] as num?)?.toDouble(),
@@ -236,6 +330,15 @@ extension ListingFirestore on Listing {
       'condition': product.condition.wireValue,
       'photos': product.imageUrls,
       'videoUrl': product.videoUrl,
+      if (product.videoPosterUrl != null)
+        'videoPosterUrl': product.videoPosterUrl,
+      if (product.videoDurationSec != null)
+        'videoDurationSec': product.videoDurationSec,
+      if (photoHashes.isNotEmpty) 'photoHashes': photoHashes,
+      if (serialMasked != null) 'serialMasked': serialMasked,
+      if (pickupLatApprox != null) 'pickupLatApprox': pickupLatApprox,
+      if (pickupLngApprox != null) 'pickupLngApprox': pickupLngApprox,
+      'locationVerified': locationVerified,
       if (product.specs.isNotEmpty) 'specs': product.specs,
       if (weightKg != null) 'weightKg': weightKg,
       if (lengthCm != null) 'lengthCm': lengthCm,

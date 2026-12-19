@@ -7,7 +7,10 @@ import '../../features/orders/screens/order_tracking_screen.dart';
 import '../../features/orders/screens/orders_screen.dart';
 import '../../features/profile/screens/kyc_screen.dart';
 import '../../features/profile/screens/my_listings_screen.dart';
+import '../../features/profile/screens/profile_screen.dart';
 import '../../features/search/screens/category_screen.dart';
+import '../../features/search/screens/search_screen.dart';
+import '../../features/wishlist/screens/wishlist_screen.dart';
 import '../models/app_notification.dart';
 
 /// Where a notification tap should land: a named route plus its arguments.
@@ -40,6 +43,14 @@ NotificationTarget? pendingNotificationTarget;
 ///   parcel_info_needed -> order tracking
 /// - acceptance_expired -> Bids & Offers
 /// - campaign      -> the linked listing or category (admin broadcasts)
+/// - price_drop    -> the dropped listing (or Wishlist)
+/// - saved_search_match -> the matching listing (or Search)
+/// - rating_received -> the order, else Profile (ratings live there)
+/// - delivery_confirm_needed / delivery_confirmed /
+///   support_window_ending / shipment_booked / picked_up /
+///   out_for_delivery / parcel_info_received -> order tracking
+/// - settlement_eligible -> the order, else Orders
+/// - listing_review -> My Listings (review outcome)
 NotificationTarget? targetForNotification({
   required String type,
   required Map<String, dynamic> data,
@@ -81,7 +92,44 @@ NotificationTarget? targetForNotification({
         BidsOffersArgs(initialTab: 0),
       );
     case 'listing_flagged':
+    case 'listing_review':
       return const NotificationTarget(MyListingsScreen.routeName);
+    case 'price_drop':
+      if (listingId != null) {
+        return NotificationTarget(
+          ListingDetailScreen.routeName,
+          ListingDetailArgs(listingId: listingId),
+        );
+      }
+      return const NotificationTarget(WishlistScreen.routeName);
+    case 'saved_search_match':
+      if (listingId != null) {
+        return NotificationTarget(
+          ListingDetailScreen.routeName,
+          ListingDetailArgs(listingId: listingId),
+        );
+      }
+      return const NotificationTarget(SearchScreen.routeName);
+    case 'rating_received':
+      if (orderId != null) {
+        return NotificationTarget(OrderTrackingScreen.routeName, orderId);
+      }
+      // Ratings preview lives on Profile; the full list is one tap
+      // further. A named route for the ratings screen would land
+      // directly (coordinator: app.dart).
+      return const NotificationTarget(ProfileScreen.routeName);
+    case 'delivery_confirm_needed':
+    case 'delivery_confirmed':
+    case 'support_window_ending':
+    case 'shipment_booked':
+    case 'picked_up':
+    case 'out_for_delivery':
+    case 'parcel_info_received':
+    case 'settlement_eligible':
+      if (orderId != null) {
+        return NotificationTarget(OrderTrackingScreen.routeName, orderId);
+      }
+      return const NotificationTarget(OrdersScreen.routeName);
     case 'kyc_verified':
     case 'kyc_rejected':
       return const NotificationTarget(KycScreen.routeName);

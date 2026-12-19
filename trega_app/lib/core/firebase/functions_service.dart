@@ -1,5 +1,7 @@
 import 'package:cloud_functions/cloud_functions.dart';
 
+import '../analytics/analytics_service.dart';
+
 /// Extracts a human-readable message from a callable failure.
 ///
 /// Firebase wraps server `HttpsError`s in [FirebaseFunctionsException]
@@ -44,6 +46,18 @@ String functionsErrorMessage(Object e, {String fallback = 'Something went wrong.
 ///   own listing; refused when sold or an offer is accepted
 /// - `reviewListing` ({listingId, approve, reason?}) -> {success, status}
 ///   (admin custom claim only)
+/// - `submitRating` ({orderId, stars, text?}) -> {success}, one rating
+///   per side per delivered order; updates the ratee's aggregates
+/// - `confirmDelivery` ({orderId}) -> {success}, buyer confirms receipt
+///   after the courier marks delivered; starts the support window
+/// - `saveSearch` ({query, categoryId?, maxPrice?, city?}) ->
+///   {success, searchId}, cap 10 per user
+/// - `deleteSavedSearch` ({searchId}) -> {success}
+/// - `editListingPrice` ({listingId, price}) -> {success}, stamps the
+///   previous price and notifies favouriters on a drop
+/// - `updateListingPickup` ({listingId, pickupAddress, pickupLat?,
+///   pickupLng?, pickupAccuracyM?, locationSource}) -> {success},
+///   booked orders keep their own snapshot
 class FunctionsService {
   FunctionsService(this._functions);
 
@@ -85,6 +99,8 @@ class FunctionsService {
     required String customerPhone,
     Map<String, String>? deliveryAddress,
     String deliveryType = 'standard',
+    double? buyerLat,
+    double? buyerLng,
   }) async {
     final result =
         await _functions.httpsCallable('createCashfreeOrder').call({
@@ -92,6 +108,10 @@ class FunctionsService {
       'customerPhone': customerPhone,
       if (deliveryAddress != null) 'deliveryAddress': deliveryAddress,
       'deliveryType': deliveryType,
+      // Sent only when the buyer shared a location at checkout, so
+      // the server can apply the 50 km Express distance rule.
+      if (buyerLat != null) 'buyerLat': buyerLat,
+      if (buyerLng != null) 'buyerLng': buyerLng,
     });
     return Map<String, dynamic>.from(result.data as Map);
   }
@@ -105,7 +125,11 @@ class FunctionsService {
     final result = await _functions
         .httpsCallable('verifyPayment')
         .call({'orderId': orderId});
-    return Map<String, dynamic>.from(result.data as Map);
+    final data = Map<String, dynamic>.from(result.data as Map);
+    if (data['paymentStatus'] == 'SUCCESS') {
+      TregaAnalytics.paymentSuccess(orderId: orderId);
+    }
+    return data;
   }
 
   // ------------------------------------------------------------ bids/offers
@@ -120,6 +144,7 @@ class FunctionsService {
         .httpsCallable('placeBid')
         .call({'listingId': listingId, 'amount': amount});
     final data = Map<String, dynamic>.from(result.data as Map);
+    TregaAnalytics.offerMade(listingId: listingId, amount: amount);
     return data['bidId'] as String;
   }
 
@@ -128,6 +153,7 @@ class FunctionsService {
   /// (`listings/{id}.acceptedBidId`) until they pay.
   Future<void> acceptBid({required String bidId}) async {
     await _functions.httpsCallable('acceptBid').call({'bidId': bidId});
+    TregaAnalytics.offerAccepted(bidId: bidId);
   }
 
   /// Rejects one open offer (seller only). The buyer is notified and may
@@ -158,6 +184,7 @@ class FunctionsService {
       'description': description,
       'photoUrls': photoUrls,
     });
+    TregaAnalytics.disputeFiled(orderId: orderId);
   }
 
   /// Sends the packed parcel size for a paid order (seller only). The
@@ -204,6 +231,95 @@ class FunctionsService {
     await _functions
         .httpsCallable('deleteOwnListing')
         .call({'listingId': listingId});
+  }
+
+  /// Changes the price of the caller's own live or pending listing.
+  /// The server stamps `previousPrice` and `priceUpdatedAt`, re-runs
+  /// the price sanity check, and notifies favouriters on a drop.
+  /// Price edits never write the listing doc directly from the app.
+  Future<void> editListingPrice({
+    required String listingId,
+    required double price,
+  }) async {
+    await _functions.httpsCallable('editListingPrice').call({
+      'listingId': listingId,
+      'price': price,
+    });
+  }
+
+  /// Updates the pickup address and point of the caller's own
+  /// listing. The server writes the precise point to
+  /// `private/details` (bumping `pickupPointVersion`) and the
+  /// rounded point plus city to the listing doc. Booked orders
+  /// keep the snapshot they were placed with.
+  Future<void> updateListingPickup({
+    required String listingId,
+    required Map<String, String> pickupAddress,
+    double? pickupLat,
+    double? pickupLng,
+    double? pickupAccuracyM,
+    required String locationSource,
+  }) async {
+    await _functions.httpsCallable('updateListingPickup').call({
+      'listingId': listingId,
+      'pickupAddress': pickupAddress,
+      if (pickupLat != null) 'pickupLat': pickupLat,
+      if (pickupLng != null) 'pickupLng': pickupLng,
+      if (pickupAccuracyM != null) 'pickupAccuracyM': pickupAccuracyM,
+      'locationSource': locationSource,
+    });
+  }
+
+  // --------------------------------------------------- ratings and delivery
+
+  /// Rates the other side of a delivered order (1 to 5 stars, with
+  /// an optional note of at most 300 characters). One rating per
+  /// side per order; the server updates the ratee's aggregates.
+  Future<void> submitRating({
+    required String orderId,
+    required int stars,
+    String? text,
+  }) async {
+    await _functions.httpsCallable('submitRating').call({
+      'orderId': orderId,
+      'stars': stars,
+      if (text != null && text.trim().isNotEmpty) 'text': text.trim(),
+    });
+  }
+
+  /// Confirms receipt of a delivered order (buyer only). Starts
+  /// the 72-hour support window from the confirmation time.
+  Future<void> confirmDelivery({required String orderId}) async {
+    await _functions
+        .httpsCallable('confirmDelivery')
+        .call({'orderId': orderId});
+  }
+
+  // --------------------------------------------------------- saved searches
+
+  /// Saves a search so the caller is notified when a matching
+  /// listing goes live. The server enforces the cap of 10 and
+  /// stores [query] and [city] lowercase; pass them already
+  /// trimmed and lowercased, or null to leave that filter open.
+  Future<void> saveSearch({
+    required String query,
+    String? categoryId,
+    double? maxPrice,
+    String? city,
+  }) async {
+    await _functions.httpsCallable('saveSearch').call({
+      'query': query,
+      if (categoryId != null) 'categoryId': categoryId,
+      if (maxPrice != null) 'maxPrice': maxPrice,
+      if (city != null) 'city': city,
+    });
+  }
+
+  /// Deletes one of the caller's saved searches.
+  Future<void> deleteSavedSearch({required String searchId}) async {
+    await _functions
+        .httpsCallable('deleteSavedSearch')
+        .call({'searchId': searchId});
   }
 
   // ---------------------------------------------------------- account

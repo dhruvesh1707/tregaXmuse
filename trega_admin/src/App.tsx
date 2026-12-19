@@ -12,6 +12,7 @@ import Orders from './pages/Orders';
 import Bids from './pages/Bids';
 import Categories from './pages/Categories';
 import Reports from './pages/Reports';
+import Ratings from './pages/Ratings';
 import Campaigns from './pages/Campaigns';
 import Settings from './pages/Settings';
 
@@ -79,6 +80,7 @@ export default function App() {
               <Route path="bids" element={<Bids />} />
               <Route path="categories" element={<Categories />} />
               <Route path="reports" element={<Reports />} />
+              <Route path="ratings" element={<Ratings />} />
               <Route path="campaigns" element={<Campaigns />} />
               <Route path="settings" element={<Settings />} />
             </Route>

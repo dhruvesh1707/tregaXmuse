@@ -12,6 +12,7 @@ import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/no_internet_state.dart';
 import '../../../core/widgets/floating_tab_bar.dart';
 import '../../../core/widgets/motion.dart';
+import '../../../core/widgets/offline_saved_banner.dart';
 import '../../../core/widgets/product_card.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/trega_scaffold.dart';
@@ -23,7 +24,9 @@ import '../../search/screens/category_screen.dart';
 import '../../search/screens/search_screen.dart';
 import '../../sell/screens/sell_flow_screen.dart';
 import '../providers/listing_providers.dart';
+import '../widgets/listing_filter_bar.dart';
 import '../widgets/promo_banner_carousel.dart';
+import '../widgets/recently_viewed_row.dart';
 
 /// The home header's single gradient: solid espresso at the top edge,
 /// seamless with the toolbar, flowing to espressoLight at the bottom
@@ -71,6 +74,9 @@ class HomeScreen extends ConsumerWidget {
     final listingsAsync = ref.watch(liveListingsProvider);
     final categoriesAsync = ref.watch(categoriesProvider);
     final unread = ref.watch(unreadNotificationsProvider).valueOrNull ?? 0;
+    final feedFilter = ref.watch(feedFilterProvider);
+    final recentlyViewed =
+        ref.watch(recentlyViewedProvider).valueOrNull ?? const <Listing>[];
 
     // First-run spotlight tour: brand-new accounts only, shown once.
     final uid = ref.watch(currentUidProvider);
@@ -142,6 +148,7 @@ class HomeScreen extends ConsumerWidget {
             onRefresh: () async {
               // The feed notifier serves its disk cache first, so this
               // completes fast and the stream refills in the background.
+              ref.invalidate(recentlyViewedProvider);
               await Future.wait([
                 ref.refresh(liveListingsProvider.future),
                 ref.refresh(categoriesProvider.future),
@@ -266,28 +273,77 @@ class HomeScreen extends ConsumerWidget {
                     ],
                   ),
                 ),
+                // Offline context: the global pill says the device is
+                // offline; this banner says the feed below is the
+                // saved copy, so cached prices are never passed off
+                // as live. Self-hides while online.
+                const SliverToBoxAdapter(child: OfflineSavedBanner()),
+                if (recentlyViewed.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: RecentlyViewedRow(
+                      listings: recentlyViewed,
+                      onClear: () async {
+                        await RecentlyViewedStore.clear();
+                        ref.invalidate(recentlyViewedProvider);
+                      },
+                    ),
+                  ),
                 SliverToBoxAdapter(
                   child: SectionHeader(
-                    title: 'Fresh listings',
+                    title: feedFilter.isActive
+                        ? 'Filtered listings'
+                        : 'Fresh listings',
                     actionLabel: 'See all',
                     onAction: () => Navigator.of(context)
                         .pushNamed(SearchScreen.routeName),
                   ),
                 ),
+                // Filters run client-side over the fetched feed (the
+                // feed is capped at 50 live listings); city chips
+                // come from the listings actually on screen.
+                SliverToBoxAdapter(
+                  child: ListingFilterBar(
+                    filter: feedFilter,
+                    cities: feedCities(
+                      listingsAsync.valueOrNull ?? const <Listing>[],
+                    ),
+                    onChanged: (f) =>
+                        ref.read(feedFilterProvider.notifier).state = f,
+                  ),
+                ),
                 listingsAsync.when(
-                  data: (listings) => listings.isEmpty
-                      ? const SliverToBoxAdapter(
-                          child: EmptyState(
-                            icon: PhosphorIconsRegular.package,
-                            title: 'No listings yet',
-                            subtitle:
-                                'Be the first to list your gear on Trega.',
-                          ),
-                        )
-                      : _ListingGrid(
-                          listings: listings,
-                          firstCardKey: TourKeys.firstCard,
+                  data: (listings) {
+                    final filtered =
+                        applyFeedFilter(listings, feedFilter);
+                    if (listings.isEmpty) {
+                      return const SliverToBoxAdapter(
+                        child: EmptyState(
+                          icon: PhosphorIconsRegular.package,
+                          title: 'No listings yet',
+                          subtitle:
+                              'Be the first to list your gear on Trega.',
                         ),
+                      );
+                    }
+                    if (filtered.isEmpty) {
+                      return SliverToBoxAdapter(
+                        child: EmptyState(
+                          icon: PhosphorIconsRegular.magnifyingGlass,
+                          title: 'No listings match these filters',
+                          subtitle:
+                              'Try a wider price range, or clear the filters to see everything.',
+                          actionLabel: 'Clear filters',
+                          onAction: () => ref
+                              .read(feedFilterProvider.notifier)
+                              .state = const FeedFilter(),
+                        ),
+                      );
+                    }
+                    return _ListingGrid(
+                      listings: filtered,
+                      firstCardKey: TourKeys.firstCard,
+                    );
+                  },
                   loading: () => SliverPadding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     sliver: SliverGrid(

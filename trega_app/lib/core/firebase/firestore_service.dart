@@ -6,7 +6,9 @@ import '../models/category.dart';
 import '../models/kyc_verification.dart';
 import '../models/listing.dart';
 import '../models/order.dart';
+import '../models/rating.dart';
 import '../models/saved_address.dart';
+import '../models/saved_search.dart';
 import '../models/user.dart';
 
 /// Typed Firestore access for Trega.
@@ -17,10 +19,12 @@ import '../models/user.dart';
 /// all UI flows go through here.
 ///
 /// Write rules of thumb (enforced by `firestore.rules`):
-/// - Listings are created as `draft` via [createListingDraft]; the
-///   `onListingCreate` trigger flips them to `live` immediately, listings
-///   go public on publish, and the team flags suspicious ones after the
-///   fact (reactive moderation). Clients never write `status` directly.
+/// - Listings are created as `draft` via [createListingDraft]. Media
+///   uploads next (Storage rules need the listing to exist), then one
+///   final [publishListingMedia] update attaches photos, hashes,
+///   video and location together. The server runs its safety checks
+///   when that update lands and flips the listing to `live` or
+///   `pending` for review. Clients never write `status` directly.
 /// - Bids and orders are written ONLY by Cloud Functions callables
 ///   ([FunctionsService]), never `set()`/`add()` from the client.
 /// - User docs are created once on sign-in; `role`/`verifiedSeller`/`kycStatus`
@@ -44,6 +48,10 @@ class FirestoreService {
       _db.collection('categories');
   CollectionReference<Map<String, dynamic>> get _kyc =>
       _db.collection('kycVerifications');
+  CollectionReference<Map<String, dynamic>> get _ratings =>
+      _db.collection('ratings');
+  CollectionReference<Map<String, dynamic>> get _savedSearches =>
+      _db.collection('savedSearches');
 
   CollectionReference<Map<String, dynamic>> _notifications(String uid) =>
       _users.doc(uid).collection('notifications');
@@ -301,8 +309,9 @@ class FirestoreService {
             .toList(),);
   }
 
-  /// Step 1 of the sell flow: creates a `draft` listing and returns its ID.
-  /// The `onListingCreate` trigger flips it to `live` immediately.
+  /// Step 1 of the sell flow: creates a `draft` listing and returns
+  /// its ID. The draft carries no media yet; [publishListingMedia]
+  /// completes the publish once uploads finish.
   Future<String> createListingDraft({
     required String sellerId,
     required String title,
@@ -354,6 +363,18 @@ class FirestoreService {
     return doc.data();
   }
 
+  /// Streams the `config/app` doc for the feature-flags reader
+  /// (`FeatureFlags` in `core/config/app_config.dart`), so a console
+  /// flip reaches open apps. Null when the doc doesn't exist; the
+  /// flags reader falls back to bundled defaults.
+  Stream<Map<String, dynamic>?> watchAppConfig() {
+    return _db
+        .collection('config')
+        .doc('app')
+        .snapshots()
+        .map((doc) => doc.data());
+  }
+
   /// Console-owned `config/fees` doc (public read): marketplace pricing,
   /// seller/buyer fee percents, fixed delivery fee, GST. Null when the doc
   /// doesn't exist, callers fall back to [FeeConfig.defaults].
@@ -366,20 +387,115 @@ class FirestoreService {
   }
 
   /// Step 2 of the sell flow: attaches uploaded photo URLs to the draft.
+  /// Kept for compatibility; new publish code uses
+  /// [publishListingMedia], which attaches everything in one update.
   Future<void> updateListingMedia(
       String listingId, List<String> photoUrls,) async {
     await _listings.doc(listingId).update({'photos': photoUrls});
   }
 
-  /// Owner-only listing data (pickup address). Stored under
-  /// `listings/{id}/private/details`, readable only by the seller and
-  /// admins (see `firestore.rules`), never by the public.
+  /// Refreshes the editable fields of a draft on a publish retry,
+  /// so edits made after a failed attempt are what actually
+  /// publishes. Drafts only: the server checks run on the final
+  /// [publishListingMedia] update, never on this one.
+  Future<void> updateListingDraftFields({
+    required String listingId,
+    required String title,
+    required String description,
+    required String categoryId,
+    required double price,
+    required String condition,
+    required bool negotiable,
+    required String city,
+    Map<String, String> specs = const {},
+  }) async {
+    await _listings.doc(listingId).update({
+      'title': title,
+      'description': description,
+      'categoryId': categoryId,
+      'price': price,
+      'condition': condition,
+      'negotiable': negotiable,
+      'city': city,
+      'specs': specs,
+    });
+  }
+
+  /// Final step of the sell flow: one update that attaches every
+  /// publish artifact together, photos, photo hashes, video, poster,
+  /// masked serial and the rounded pickup point.
   ///
-  /// The address is a structured map: `line1`, `line2` (optional landmark),
-  /// `city`, `state`, `pincode`.
+  /// A single update matters: the server runs its listing checks
+  /// (duplicate photo and serial, new-seller limits, price sanity,
+  /// missing video) the first time photos and video are both
+  /// present on a draft. Splitting the fields across updates could
+  /// run those checks against half-written data. The full serial
+  /// and the precise coordinates never touch this doc; they live in
+  /// `private/details` via [saveListingPrivateDetails].
+  Future<void> publishListingMedia({
+    required String listingId,
+    required List<String> photoUrls,
+    required List<String> photoHashes,
+    String? videoUrl,
+    String? videoPosterUrl,
+    int? videoDurationSec,
+    String? serialMasked,
+    required String city,
+    double? pickupLatApprox,
+    double? pickupLngApprox,
+    required bool locationVerified,
+  }) async {
+    await _listings.doc(listingId).update({
+      'photos': photoUrls,
+      'photoHashes': photoHashes,
+      'videoUrl': videoUrl,
+      'videoPosterUrl': videoPosterUrl,
+      'videoDurationSec': videoDurationSec,
+      'serialMasked': serialMasked,
+      'city': city,
+      'pickupLatApprox': pickupLatApprox,
+      'pickupLngApprox': pickupLngApprox,
+      'locationVerified': locationVerified,
+    });
+  }
+
+  /// How many of the seller's listings currently count against the
+  /// new-seller cap: live plus pending. Single-field query on
+  /// `sellerId` with the status filter in code, so no composite
+  /// index is needed. The server enforces the same cap; this count
+  /// lets the sell flow explain the limit before publish.
+  Future<int> countSellerActiveListings(String sellerId) async {
+    final snap =
+        await _listings.where('sellerId', isEqualTo: sellerId).limit(100).get();
+    var count = 0;
+    for (final doc in snap.docs) {
+      final status = doc.data()['status'] as String?;
+      if (status == 'live' || status == 'pending') count++;
+    }
+    return count;
+  }
+
+  /// Owner-only listing data (pickup address, full serial, precise
+  /// pickup point). Stored under `listings/{id}/private/details`,
+  /// readable only by the seller and admins (see
+  /// `firestore.rules`), never by the public.
+  ///
+  /// The address is a structured map: `line1`, `line2` (optional
+  /// landmark), `city`, `state`, `pincode`. The full
+  /// [serialNumber] and the precise [pickupLat]/[pickupLng] live
+  /// only here; the public listing carries the masked serial and
+  /// coordinates rounded to 2 decimal places. [pickupPointVersion]
+  /// starts at 1 and the pickup-edit callable bumps it, so booked
+  /// orders can tell which point they snapshotted.
   Future<void> saveListingPrivateDetails(
     String listingId, {
     required Map<String, String> pickupAddress,
+    String? serialNumber,
+    double? pickupLat,
+    double? pickupLng,
+    double? pickupAccuracyM,
+    DateTime? pickupCapturedAt,
+    String locationSource = 'manual',
   }) {
     return _listings
         .doc(listingId)
@@ -387,6 +503,14 @@ class FirestoreService {
         .doc('details')
         .set({
       'pickupAddress': pickupAddress,
+      if (serialNumber != null) 'serialNumber': serialNumber,
+      if (pickupLat != null) 'pickupLat': pickupLat,
+      if (pickupLng != null) 'pickupLng': pickupLng,
+      if (pickupAccuracyM != null) 'pickupAccuracyM': pickupAccuracyM,
+      if (pickupCapturedAt != null)
+        'pickupCapturedAt': Timestamp.fromDate(pickupCapturedAt),
+      'pickupPointVersion': 1,
+      'locationSource': locationSource,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true),);
   }
@@ -630,6 +754,51 @@ class FirestoreService {
         return KycVerification(uid: uid);
       }
       return KycVerification.fromFirestore(doc.data()!, uid);
+    });
+  }
+
+  // ── Ratings and saved searches (read-only; callables write) ───────────
+
+  /// Visible ratings received by [uid], newest first.
+  ///
+  /// Two equality filters (`rateeUid`, `hidden == false`): Firestore
+  /// serves multiple equality filters by merging single-field
+  /// indexes, so no composite index is needed, and the hidden
+  /// filter keeps the query provable against the ratings read rule
+  /// (hidden ratings are readable only by the rater and admins).
+  /// Sorting happens in code.
+  Stream<List<UserRating>> watchUserRatings(String uid) {
+    return _ratings
+        .where('rateeUid', isEqualTo: uid)
+        .where('hidden', isEqualTo: false)
+        .snapshots()
+        .map((snap) {
+      final items = snap.docs
+          .map((d) => UserRating.fromFirestore(d.data(), d.id))
+          .toList();
+      items.sort((a, b) {
+        final at = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final bt = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+        return bt.compareTo(at);
+      });
+      return items;
+    });
+  }
+
+  /// The caller's saved searches, newest first. Single-field `uid`
+  /// query with in-code sort; creates and deletes go through the
+  /// `saveSearch` / `deleteSavedSearch` callables.
+  Stream<List<SavedSearch>> watchSavedSearches(String uid) {
+    return _savedSearches.where('uid', isEqualTo: uid).snapshots().map((snap) {
+      final items = snap.docs
+          .map((d) => SavedSearch.fromFirestore(d.data(), d.id))
+          .toList();
+      items.sort((a, b) {
+        final at = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final bt = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+        return bt.compareTo(at);
+      });
+      return items;
     });
   }
 

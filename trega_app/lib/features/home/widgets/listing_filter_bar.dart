@@ -1,0 +1,336 @@
+import 'package:flutter/material.dart';
+import 'package:trega/core/icons/phosphor_icons.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/firebase/functions_service.dart';
+import '../../../core/models/category.dart';
+import '../../../core/models/product.dart';
+import '../../../core/theme/app_colors.dart';
+import '../../../core/widgets/motion.dart';
+import '../../../core/widgets/offline_saved_banner.dart';
+import '../../../core/widgets/trega_toast.dart';
+import '../providers/listing_providers.dart';
+
+/// One price bucket chip: label plus inclusive bounds.
+typedef _PriceBucket = ({String label, double? min, double? max});
+
+const _priceBuckets = <_PriceBucket>[
+  (label: 'Any price', min: null, max: null),
+  (label: 'Under ₹5k', min: null, max: 5000),
+  (label: '₹5k to ₹10k', min: 5000, max: 10000),
+  (label: '₹10k to ₹25k', min: 10000, max: 25000),
+  (label: '₹25k to ₹50k', min: 25000, max: 50000),
+  (label: '₹50k+', min: 50000, max: null),
+];
+
+/// Filter chips for listing grids: price range, condition, city,
+/// and (when [categories] is given) category.
+///
+/// Controlled widget: the caller owns the [FeedFilter] and applies
+/// it with [applyFeedFilter]. Filtering is client-side over the
+/// fetched feed, which is the honest scale for a 50-listing feed;
+/// the chips say exactly what they filter.
+///
+/// The save-search button stores the current query plus filter
+/// server-side through the `saveSearch` callable (cap 10, enforced
+/// server-side). Failures are rendered as toasts, never silent.
+class ListingFilterBar extends ConsumerWidget {
+  final FeedFilter filter;
+  final ValueChanged<FeedFilter> onChanged;
+
+  /// Cities present in the current feed, for the city chips.
+  final List<String> cities;
+
+  /// When non-null, a category chip row is shown.
+  final List<Category>? categories;
+
+  /// Query text saved with the search (Search screen passes its
+  /// field text; Home passes empty).
+  final String saveQuery;
+
+  /// Category saved with the search when the screen is already
+  /// scoped to one (Category screen). Falls back to the filter's
+  /// category when null.
+  final String? saveCategoryId;
+
+  final bool showSaveSearch;
+
+  const ListingFilterBar({
+    super.key,
+    required this.filter,
+    required this.onChanged,
+    this.cities = const [],
+    this.categories,
+    this.saveQuery = '',
+    this.saveCategoryId,
+    this.showSaveSearch = true,
+  });
+
+  Future<void> _saveSearch(BuildContext context, WidgetRef ref) async {
+    final uid = ref.read(currentUidProvider);
+    if (uid == null) {
+      await showTregaToast(
+        context,
+        'Sign in to save searches and get match alerts.',
+        title: 'Sign in needed',
+        kind: TregaToastKind.info,
+      );
+      return;
+    }
+    if (isDeviceOffline) {
+      await showTregaToast(
+        context,
+        'You are offline. Reconnect and try again.',
+        title: 'Could not save search',
+        kind: TregaToastKind.error,
+      );
+      return;
+    }
+    try {
+      await ref.read(functionsServiceProvider).saveSearch(
+            query: saveQuery.trim().toLowerCase(),
+            categoryId: saveCategoryId ?? filter.categoryId,
+            maxPrice: filter.maxPrice,
+            city: filter.city?.trim().toLowerCase(),
+          );
+      if (!context.mounted) return;
+      await showTregaToast(
+        context,
+        'We will notify you when a matching listing goes live.',
+        title: 'Search saved',
+        kind: TregaToastKind.success,
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      await showTregaToast(
+        context,
+        functionsErrorMessage(
+          e,
+          fallback: 'Could not save this search. Try again.',
+        ),
+        title: 'Could not save search',
+        kind: TregaToastKind.error,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final textTheme = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                PhosphorIconsRegular.squaresFour,
+                size: 16,
+                color: AppColors.primary,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                'Filters',
+                style: textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const Spacer(),
+              if (filter.isActive)
+                TextButton(
+                  onPressed: () => onChanged(const FeedFilter()),
+                  child: const Text('Clear'),
+                ),
+              if (showSaveSearch)
+                TextButton.icon(
+                  onPressed: () => _saveSearch(context, ref),
+                  icon: const Icon(
+                    PhosphorIconsRegular.bell,
+                    size: 16,
+                  ),
+                  label: const Text('Save search'),
+                ),
+            ],
+          ),
+          _chipRow(
+            context,
+            label: 'Price',
+            chips: [
+              for (final bucket in _priceBuckets)
+                _FilterChip(
+                  label: bucket.label,
+                  selected: filter.minPrice == bucket.min &&
+                      filter.maxPrice == bucket.max,
+                  onTap: () => onChanged(
+                    filter.copyWith(
+                      minPrice: bucket.min,
+                      maxPrice: bucket.max,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          _chipRow(
+            context,
+            label: 'Condition',
+            chips: [
+              _FilterChip(
+                label: 'All',
+                selected: filter.condition == null,
+                onTap: () =>
+                    onChanged(filter.copyWith(condition: null)),
+              ),
+              for (final c in Condition.values)
+                _FilterChip(
+                  label: c.label,
+                  selected: filter.condition == c,
+                  onTap: () =>
+                      onChanged(filter.copyWith(condition: c)),
+                ),
+            ],
+          ),
+          if (cities.isNotEmpty)
+            _chipRow(
+              context,
+              label: 'City',
+              chips: [
+                _FilterChip(
+                  label: 'All cities',
+                  selected: filter.city == null,
+                  onTap: () => onChanged(filter.copyWith(city: null)),
+                ),
+                for (final city in cities)
+                  _FilterChip(
+                    label: city,
+                    selected: filter.city == city,
+                    onTap: () =>
+                        onChanged(filter.copyWith(city: city)),
+                  ),
+              ],
+            ),
+          if (categories != null && categories!.isNotEmpty)
+            _chipRow(
+              context,
+              label: 'Category',
+              chips: [
+                _FilterChip(
+                  label: 'All',
+                  selected: filter.categoryId == null,
+                  onTap: () =>
+                      onChanged(filter.copyWith(categoryId: null)),
+                ),
+                for (final c in categories!)
+                  _FilterChip(
+                    label: c.name,
+                    selected: filter.categoryId == c.id,
+                    onTap: () =>
+                        onChanged(filter.copyWith(categoryId: c.id)),
+                  ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chipRow(
+    BuildContext context, {
+    required String label,
+    required List<Widget> chips,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 72,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(
+                label,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.textSecondary,
+                    ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: SizedBox(
+              height: 48,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: chips,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Flat pill chip on the cream body: primary fill when selected,
+/// white with a hairline border when not. Row-centered label with
+/// a 44pt minimum touch target, never Center/Align.
+class _FilterChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _FilterChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(999));
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: Pressable(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          child: Material(
+            color: selected ? AppColors.primary : AppColors.surface,
+            borderRadius: radius,
+            child: InkWell(
+              borderRadius: radius,
+              onTap: onTap,
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: radius,
+                  border: Border.all(
+                    color:
+                        selected ? AppColors.primary : AppColors.divider,
+                  ),
+                ),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      style: TextStyle(
+                        color: selected
+                            ? Colors.white
+                            : AppColors.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
