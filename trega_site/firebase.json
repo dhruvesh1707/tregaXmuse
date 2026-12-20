@@ -4,6 +4,13 @@
     "ignore": [
       "firebase.json"
     ],
-    "cleanUrls": true
+    "cleanUrls": true,
+    "redirects": [
+      {
+        "source": "/r/:code",
+        "destination": "https://listings.trega.in/r/:code",
+        "type": 302
+      }
+    ]
   }
 }

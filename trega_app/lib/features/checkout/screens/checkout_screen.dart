@@ -868,7 +868,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
             subtitle: orderEligible
                 ? (distanceEligible && !cityEligible
                     ? 'Arrives ${config.deliveryDayLabel(DateTime.now())}. '
-                        'You are ${distanceBucketLabel(distanceKm!).toLowerCase()} '
+                        'You are ${distanceBucketLabel(distanceKm).toLowerCase()} '
                         'from the seller.'
                     : 'Arrives ${config.deliveryDayLabel(DateTime.now())}')
                 : buyerCity.trim().isEmpty

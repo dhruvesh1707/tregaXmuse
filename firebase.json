@@ -64,6 +64,13 @@
           }
         },
         {
+          "source": "/r/**",
+          "function": {
+            "functionId": "listingPage",
+            "region": "asia-south1"
+          }
+        },
+        {
           "source": "/sitemap-listings.xml",
           "function": {
             "functionId": "listingsSitemap",

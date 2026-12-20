@@ -25,7 +25,7 @@ abstract final class PhotoHash {
   static Future<String?> hashFile(String path) async {
     try {
       final bytes = await File(path).readAsBytes();
-      return hashBytes(bytes);
+      return await hashBytes(bytes);
     } catch (_) {
       return null;
     }

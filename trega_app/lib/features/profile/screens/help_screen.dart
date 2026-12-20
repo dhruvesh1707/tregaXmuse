@@ -503,48 +503,6 @@ class HelpScreen extends ConsumerWidget {
 class SafetyExplainerSection extends ConsumerWidget {
   const SafetyExplainerSection({super.key});
 
-  /// Support tickets need an account (the thread is tied to
-  /// the user). Signed-out taps explain and route to sign-in
-  /// instead of failing silently.
-  Future<void> _openSupport(BuildContext context, WidgetRef ref) async {
-    if (ref.read(currentUidProvider) == null) {
-      await showTregaToast(
-        context,
-        'Sign in first, then your support conversation stays '
-        'with your account.',
-        title: 'Sign in needed',
-        kind: TregaToastKind.info,
-      );
-      if (!context.mounted) return;
-      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
-      return;
-    }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => const SupportNewTicketScreen(),
-      ),
-    );
-  }
-
-  Future<void> _openTickets(BuildContext context, WidgetRef ref) async {
-    if (ref.read(currentUidProvider) == null) {
-      await showTregaToast(
-        context,
-        'Sign in first to see your support tickets.',
-        title: 'Sign in needed',
-        kind: TregaToastKind.info,
-      );
-      if (!context.mounted) return;
-      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
-      return;
-    }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => const SupportTicketsScreen(),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final textTheme = Theme.of(context).textTheme;
@@ -666,48 +624,6 @@ class _FaqTile extends ConsumerWidget {
 
   const _FaqTile(
       {required this.question, required this.answer, this.index = 0});
-
-  /// Support tickets need an account (the thread is tied to
-  /// the user). Signed-out taps explain and route to sign-in
-  /// instead of failing silently.
-  Future<void> _openSupport(BuildContext context, WidgetRef ref) async {
-    if (ref.read(currentUidProvider) == null) {
-      await showTregaToast(
-        context,
-        'Sign in first, then your support conversation stays '
-        'with your account.',
-        title: 'Sign in needed',
-        kind: TregaToastKind.info,
-      );
-      if (!context.mounted) return;
-      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
-      return;
-    }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => const SupportNewTicketScreen(),
-      ),
-    );
-  }
-
-  Future<void> _openTickets(BuildContext context, WidgetRef ref) async {
-    if (ref.read(currentUidProvider) == null) {
-      await showTregaToast(
-        context,
-        'Sign in first to see your support tickets.',
-        title: 'Sign in needed',
-        kind: TregaToastKind.info,
-      );
-      if (!context.mounted) return;
-      await Navigator.of(context).pushNamed(PhoneAuthScreen.routeName);
-      return;
-    }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => const SupportTicketsScreen(),
-      ),
-    );
-  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {

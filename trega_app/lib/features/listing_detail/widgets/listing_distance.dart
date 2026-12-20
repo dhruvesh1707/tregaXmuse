@@ -134,7 +134,7 @@ Future<LocationFixResult> captureBestFix({
       onError: (Object _) => finish(),
     );
     timer = Timer(window, finish);
-    return completer.future;
+    return await completer.future;
   } catch (_) {
     return const LocationFixResult.failure(
       'Could not get your location. Try again.',

@@ -736,7 +736,7 @@ class _TrackingContentState extends ConsumerState<_TrackingContent> {
                   const SizedBox(height: 8),
                   Text(
                     'You can report a problem until '
-                    '${_deadlineText(windowEnd!, now)}.',
+                    '${_deadlineText(windowEnd, now)}.',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: AppColors.textSecondary,
                         ),

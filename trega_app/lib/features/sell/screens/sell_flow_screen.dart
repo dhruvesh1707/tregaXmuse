@@ -610,7 +610,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
         if (hasVideo) {
           final posterPath = videoData?['posterPath'] as String?;
           _processedVideo = ProcessedVideo(
-            file: File(videoPath!),
+            file: File(videoPath),
             posterFile: posterPath != null && File(posterPath).existsSync()
                 ? File(posterPath)
                 : null,
