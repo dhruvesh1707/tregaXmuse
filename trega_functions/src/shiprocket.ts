@@ -871,6 +871,12 @@ export async function createShipmentForOrder(
     if (!snap.exists) return "missing";
     const d = snap.data() as Record<string, unknown>;
     if (d.paymentStatus !== "SUCCESS") return "not_paid";
+    // A cancelled or returned order must never book a courier or debit
+    // the wallet, whatever path asks (sweep, seller submit, admin
+    // retry).
+    if (d.status === "cancelled" || d.status === "returned") {
+      return "cancelled";
+    }
     const st = d.shipmentStatus as string | undefined;
     if (st === "creating" || st === "pickup_scheduled") return "already";
     // Explicit AWB guard: an order that already carries an AWB has a
@@ -1181,6 +1187,14 @@ async function maybeSendParcelReminder(
   try {
     const data = doc.data();
     if (parcelFrom(data) !== null) return false;
+    // Reminders only make sense while the order still waits for its
+    // first booking step. Once the status moves past placed (pickup
+    // scheduled, delivered, returned, cancelled), the parcel ask is
+    // moot: an express order the team already booked and delivered
+    // must not keep pinging the seller for parcel details. A missing
+    // status on a legacy order still counts as waiting.
+    const orderStatus = typeof data.status === "string" ? data.status : "";
+    if (orderStatus !== "" && orderStatus !== "placed") return false;
     const sellerId = typeof data.sellerId === "string" ? data.sellerId : "";
     if (!sellerId) return false;
     const elapsed = now - startedAtMs;
@@ -1281,6 +1295,10 @@ export async function shipAwaitingParcelsHandler(): Promise<{
   let attempted = 0;
   let shipped = 0;
   for (const doc of snap.docs) {
+    // A cancelled or returned order must never be reminded or booked,
+    // even when an admin cancelled it inside the parcel hold.
+    const sweepStatus = doc.data().status;
+    if (sweepStatus === "cancelled" || sweepStatus === "returned") continue;
     const deadlineMs =
       (
         doc.data().parcelDeadline as
@@ -1350,6 +1368,10 @@ export async function retryShipmentHandler(
     if (!snap.exists) return "missing";
     const d = snap.data() as Record<string, unknown>;
     if (d.paymentStatus !== "SUCCESS") return "not_paid";
+    // A cancelled or returned order is never force-booked.
+    if (d.status === "cancelled" || d.status === "returned") {
+      return "cancelled";
+    }
     const st = d.shipmentStatus as string | undefined;
     if (st !== "failed" && st !== "awaiting_parcel") return "not_failed";
     // A completed booking (AWB assigned and pickup requested) is
@@ -1374,6 +1396,12 @@ export async function retryShipmentHandler(
   if (claim === "missing") throw new HttpsError("not-found", "Order not found.");
   if (claim === "not_paid") {
     throw new HttpsError("failed-precondition", "Order is not paid.");
+  }
+  if (claim === "cancelled") {
+    throw new HttpsError(
+      "failed-precondition",
+      "Order is cancelled or returned."
+    );
   }
   if (claim === "not_failed") {
     throw new HttpsError(
