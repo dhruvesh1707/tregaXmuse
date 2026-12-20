@@ -355,6 +355,13 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
       body: CustomScrollView(
         slivers: [
           SliverAppBar(
+            leading: _HeroActionChip(
+              child: IconButton(
+                icon: const Icon(Icons.arrow_back_ios_new),
+                tooltip: 'Back',
+                onPressed: () => Navigator.of(context).maybePop(),
+              ),
+            ),
             expandedHeight: 320,
             pinned: true,
             backgroundColor: AppColors.espresso,
@@ -477,23 +484,35 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
               ),
             ),
             actions: [
-              LikeButton(
-                isLiked: listing.isLiked,
-                unlikedColor: Colors.white,
-                onTap: () => _toggleLike(listing),
-              ),
-              Builder(
-                builder: (shareBtnContext) => IconButton(
-                  icon: const Icon(PhosphorIconsRegular.shareNetwork),
-                  tooltip: 'Share listing',
-                  onPressed: () => _shareListing(shareBtnContext, listing),
+              // Espresso backing chips: bare white line icons
+              // vanish on busy or light photos. Every hero
+              // action sits on a 44dp dark circle so it reads
+              // on any listing photo.
+              _HeroActionChip(
+                child: LikeButton(
+                  isLiked: listing.isLiked,
+                  unlikedColor: Colors.white,
+                  onTap: () => _toggleLike(listing),
                 ),
               ),
-              IconButton(
-                icon: const Icon(PhosphorIconsRegular.flag),
-                tooltip: 'Report listing',
-                onPressed: () => _reportListing(context, listing),
+              Builder(
+                builder: (shareBtnContext) => _HeroActionChip(
+                  child: IconButton(
+                    icon: const Icon(PhosphorIconsRegular.shareNetwork),
+                    tooltip: 'Share listing',
+                    onPressed: () =>
+                        _shareListing(shareBtnContext, listing),
+                  ),
+                ),
               ),
+              _HeroActionChip(
+                child: IconButton(
+                  icon: const Icon(PhosphorIconsRegular.flag),
+                  tooltip: 'Report listing',
+                  onPressed: () => _reportListing(context, listing),
+                ),
+              ),
+              const SizedBox(width: 8),
             ],
           ),
           SliverToBoxAdapter(
@@ -1251,6 +1270,33 @@ class _OfferSheetState extends State<_OfferSheet> {
   }
 }
 
+/// Dark backing chip behind a hero overlay icon, so white line
+/// icons stay readable on any photo, light or busy. The chip
+/// is the 44dp tap target frame; the button inside keeps its
+/// own semantics and tooltip.
+class _HeroActionChip extends StatelessWidget {
+  final Widget child;
+
+  const _HeroActionChip({required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 44,
+      height: 44,
+      margin: const EdgeInsets.symmetric(horizontal: 3),
+      decoration: BoxDecoration(
+        color: AppColors.espresso.withValues(alpha: 0.55),
+        shape: BoxShape.circle,
+      ),
+      child: IconTheme(
+        data: const IconThemeData(color: Colors.white, size: 22),
+        child: child,
+      ),
+    );
+  }
+}
+
 /// Bottom sheet for reporting a listing: fixed reasons, no free text.
 class _ReportSheet extends StatelessWidget {
   const _ReportSheet();
@@ -1265,7 +1311,16 @@ class _ReportSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
-    return SafeArea(
+    // The Cupertino modal sheet provides no Material ancestor,
+    // and ListTile throws without one. In release that throw
+    // renders as the grey error box that filled this sheet.
+    // The Material wrapper restores the ink surface the reason
+    // rows need, so the options render as tappable rows.
+    return Material(
+      color: AppColors.surface,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+      clipBehavior: Clip.antiAlias,
+      child: SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
         child: Column(
@@ -1302,6 +1357,7 @@ class _ReportSheet extends StatelessWidget {
               ),
           ],
         ),
+      ),
       ),
     );
   }

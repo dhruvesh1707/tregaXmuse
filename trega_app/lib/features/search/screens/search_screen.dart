@@ -331,6 +331,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                                 }
                                 final listing = results[i];
                                 return Entrance(
+                                  key: ValueKey(
+                                      'search-listing-${listing.id}'),
                                   index: i % 8,
                                   child: ProductCard(
                                     listing: listing,

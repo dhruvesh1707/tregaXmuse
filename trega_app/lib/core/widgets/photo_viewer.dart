@@ -42,10 +42,18 @@ Future<void> showFullScreenPhoto(BuildContext context, String imageUrl) {
           Positioned(
             top: MediaQuery.of(dialogContext).padding.top + 8,
             left: 8,
-            child: IconButton(
-              icon: const Icon(Icons.close, color: Colors.white, size: 28),
-              tooltip: 'Close photo',
-              onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.55),
+                shape: BoxShape.circle,
+              ),
+              child: IconButton(
+                icon: const Icon(Icons.close, color: Colors.white, size: 24),
+                tooltip: 'Close photo',
+                onPressed: () => Navigator.of(dialogContext).pop(),
+              ),
             ),
           ),
         ],

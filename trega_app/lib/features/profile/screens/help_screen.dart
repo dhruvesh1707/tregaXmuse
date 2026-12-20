@@ -545,6 +545,7 @@ class SafetyExplainerSection extends ConsumerWidget {
       children: [
         for (var i = 0; i < points.length; i++)
           Entrance(
+            key: ValueKey('help-point-$i'),
             index: i,
             child: Container(
               margin: const EdgeInsets.only(bottom: 10),
@@ -629,6 +630,7 @@ class _FaqTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final textTheme = Theme.of(context).textTheme;
     return Entrance(
+      key: ValueKey('help-faq-$question'),
       index: index,
       child: Container(
         margin: const EdgeInsets.only(bottom: 10),

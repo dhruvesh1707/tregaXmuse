@@ -188,6 +188,8 @@ class _CategoryScreenState extends ConsumerState<CategoryScreen> {
                                     }
                                     final listing = filtered[i];
                                     return Entrance(
+                                      key: ValueKey(
+                                          'category-listing-${listing.id}'),
                                       index: i % 8,
                                       child: ProductCard(
                                         listing: listing,

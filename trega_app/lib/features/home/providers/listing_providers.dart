@@ -207,9 +207,42 @@ class LiveListingsNotifier extends AsyncNotifier<FeedPageState> {
     );
   }
 
+  String? _lastSignature;
+
+  /// Cheap identity of what the feed renders. The first page is
+  /// a live stream: any write to a listed doc (a view count, a
+  /// like) ticks a snapshot, and publishing every tick rebuilds
+  /// the whole home screen mid-scroll. Publishing only when
+  /// the rendered signature changes keeps scroll frames for
+  /// scrolling.
+  String _signatureOf(List<Listing> listings) {
+    final b = StringBuffer();
+    for (final l in listings) {
+      b
+        ..write(l.id)
+        ..write('|')
+        ..write(l.price)
+        ..write('|')
+        ..write(l.previousPrice)
+        ..write('|')
+        ..write(l.status)
+        ..write('|')
+        ..write(l.isLiked)
+        ..write('|')
+        ..write(l.viewsCount)
+        ..write(';');
+    }
+    return b.toString();
+  }
+
   void _publish() {
     if (state.hasValue || state.isLoading) {
-      state = AsyncData(_snapshot());
+      final snap = _snapshot();
+      final signature =
+          '${_signatureOf(snap.listings)}#${snap.hasMore}#${snap.loadingMore}#${snap.loadMoreError != null}';
+      if (signature == _lastSignature) return;
+      _lastSignature = signature;
+      state = AsyncData(snap);
     }
   }
 

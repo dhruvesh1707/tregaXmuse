@@ -69,14 +69,29 @@ class _FadeSlideInState extends State<FadeSlideIn>
     CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
   );
 
+  bool _started = false;
+
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
     if (_entranceAlreadyPlayed(widget.key)) {
       _controller.value = 1;
       return;
     }
     _markEntrancePlayed(widget.key);
+    // Built mid-scroll: render settled. An entrance that starts
+    // while the list is moving ghosts the item in under the
+    // user's finger, which reads as flicker even when it plays
+    // only once. Entrances are for items present at rest:
+    // first layout, filter changes, route entry.
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable != null &&
+        scrollable.position.isScrollingNotifier.value) {
+      _controller.value = 1;
+      return;
+    }
     if (widget.delay == Duration.zero) {
       _controller.forward();
     } else {
@@ -96,7 +111,13 @@ class _FadeSlideInState extends State<FadeSlideIn>
   Widget build(BuildContext context) {
     return FadeTransition(
       opacity: _opacity,
-      child: SlideTransition(position: _offset, child: widget.child),
+      child: SlideTransition(
+        position: _offset,
+        // Isolate the child's raster (shadows, clips, photos)
+        // so scroll repaints composite the cached layer instead
+        // of re-rasterizing neighbours every frame.
+        child: RepaintBoundary(child: widget.child),
+      ),
     );
   }
 }
@@ -424,14 +445,30 @@ class _EntranceState extends State<Entrance>
     CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
   );
 
+  bool _started = false;
+
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
     if (_entranceAlreadyPlayed(widget.key)) {
       _controller.value = 1;
       return;
     }
     _markEntrancePlayed(widget.key);
+    // Built mid-scroll: render settled. The play-once registry
+    // alone cannot stop first-play ghosting: on a fresh scroll
+    // every item is a first play, so cards faded and rose under
+    // the moving viewport. Items built while the scrollable is
+    // moving now appear settled; items present at rest still
+    // get the staggered entrance.
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable != null &&
+        scrollable.position.isScrollingNotifier.value) {
+      _controller.value = 1;
+      return;
+    }
     final steps = widget.index < 0
         ? 0
         : (widget.index > 5 ? 5 : widget.index);
@@ -458,7 +495,13 @@ class _EntranceState extends State<Entrance>
     }
     return FadeTransition(
       opacity: _opacity,
-      child: SlideTransition(position: _offset, child: widget.child),
+      child: SlideTransition(
+        position: _offset,
+        // Isolate the child's raster (shadows, clips, photos)
+        // so scroll repaints composite the cached layer instead
+        // of re-rasterizing neighbours every frame.
+        child: RepaintBoundary(child: widget.child),
+      ),
     );
   }
 }

@@ -249,19 +249,23 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
                           padding: const EdgeInsets.fromLTRB(12, 0, 4, 0),
                           child: Row(
                             children: [
-                              Text(
-                                '${_durationLabel(controller.value.position)} / '
-                                '${_durationLabel(controller.value.duration)}',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  shadows: [
-                                    Shadow(
-                                      color: Colors.black54,
-                                      blurRadius: 6,
-                                    ),
-                                  ],
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: Colors.black
+                                      .withValues(alpha: 0.35),
+                                  borderRadius:
+                                      BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '${_durationLabel(controller.value.position)} / '
+                                  '${_durationLabel(controller.value.duration)}',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
                               const Spacer(),

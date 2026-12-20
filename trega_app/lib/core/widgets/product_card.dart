@@ -114,8 +114,13 @@ class ProductCard extends ConsumerWidget {
                               // full-screen view.
                               memCacheWidth: 600,
                               memCacheHeight: 600,
-                              placeholder: (context, url) => const ShimmerBox(
-                                borderRadius: BorderRadius.zero,
+                              // Solid placeholder, not shimmer: a
+                              // remounted card whose photo resolves
+                              // a frame later swaps calm colour to
+                              // photo. Animated shimmer made that
+                              // swap read as flicker mid-scroll.
+                              placeholder: (context, url) => Container(
+                                color: AppColors.tileBackground,
                               ),
                               errorWidget: (context, url, error) => Container(
                                 color: AppColors.primarySoft,
@@ -146,10 +151,20 @@ class ProductCard extends ConsumerWidget {
                         Positioned(
                           top: 4,
                           right: 4,
-                          child: LikeButton(
-                            isLiked: listing.isLiked,
-                            unlikedColor: AppColors.textPrimary,
-                            onTap: onLikeToggle ?? () => _toggleLike(ref),
+                          // Espresso backing chip: a bare heart
+                          // vanishes on busy or dark photos.
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: AppColors.espresso
+                                  .withValues(alpha: 0.55),
+                              shape: BoxShape.circle,
+                            ),
+                            child: LikeButton(
+                              isLiked: listing.isLiked,
+                              unlikedColor: Colors.white,
+                              onTap:
+                                  onLikeToggle ?? () => _toggleLike(ref),
+                            ),
                           ),
                         ),
                         if (expressEligible)

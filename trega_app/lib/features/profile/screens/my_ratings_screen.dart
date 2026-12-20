@@ -98,6 +98,7 @@ class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList> {
           children: [
             for (var i = 0; i < items.length; i++)
               Entrance(
+                key: ValueKey('rating-${items[i].id}'),
                 index: i % 8,
                 child: _RatingTile(rating: items[i]),
               ),

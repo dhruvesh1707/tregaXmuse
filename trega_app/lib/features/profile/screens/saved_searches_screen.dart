@@ -232,6 +232,8 @@ class _SavedSearchesScreenState extends ConsumerState<SavedSearchesScreen> {
                     const SizedBox(height: 12),
                     for (var i = 0; i < items.length; i++)
                       Entrance(
+                        key: ValueKey(
+                            'saved-search-${items[i].id}'),
                         index: i % 8,
                         child: Container(
                           margin: const EdgeInsets.only(bottom: 10),

@@ -235,6 +235,7 @@ class _NotificationsScreenState
                           ? ''
                           : timeAgo(n.createdAt!);
                       return Entrance(
+                        key: ValueKey('notification-${n.id}'),
                         index: i % 8,
                         child: Container(
                           margin: const EdgeInsets.fromLTRB(

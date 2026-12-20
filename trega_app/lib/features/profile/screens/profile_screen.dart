@@ -494,47 +494,6 @@ class _AccountSecurityCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
-    // One shared style for every value in the card, tabular
-    // figures so digits share a baseline and width across rows.
-    final valueStyle = textTheme.bodyMedium?.copyWith(
-      fontWeight: FontWeight.w600,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    Widget row(IconData icon, String label, String value) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Row(
-          children: [
-            Icon(icon, size: 18, color: AppColors.primary),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textTheme.bodyMedium,
-              ),
-            ),
-            const SizedBox(width: 12),
-            // Expanded (tight) with end-aligned text puts every
-            // value on the same right edge. The old Spacer plus
-            // loose Flexible pair split the free space between
-            // the spacer and a shrink-wrapped value box, so each
-            // value ended at a different x depending on its
-            // length (Verified floated mid-card).
-            Expanded(
-              child: Text(
-                value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.end,
-                style: valueStyle,
-              ),
-            ),
-          ],
-        ),
-      );
-    }
 
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 4, 16, 12),
@@ -556,28 +515,103 @@ class _AccountSecurityCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 4),
-          row(
-            PhosphorIconsRegular.deviceMobile,
-            'Sign-in phone',
-            phone.isEmpty ? 'Not on file' : phone,
+          _SecurityRow(
+            icon: PhosphorIconsRegular.deviceMobile,
+            label: 'Sign-in phone',
+            value: phone.isEmpty ? 'Not on file' : phone,
           ),
-          row(
-            PhosphorIconsRegular.sealCheck,
-            'Seller KYC',
-            kycVerified ? 'Verified' : 'Not verified',
+          _SecurityRow(
+            icon: PhosphorIconsRegular.sealCheck,
+            label: 'Seller KYC',
+            value: kycVerified ? 'Verified' : 'Not verified',
           ),
           if (memberSince != null)
-            row(
-              PhosphorIconsRegular.user,
-              'Member since',
-              _monthYear(memberSince!),
+            _SecurityRow(
+              icon: PhosphorIconsRegular.user,
+              label: 'Member since',
+              value: _monthYear(memberSince!),
             ),
-          Text(
-            'Sign-in uses a one-time code sent to this phone. '
-            'Never share that code with anyone.',
-            style: textTheme.bodySmall,
+          Padding(
+            // Indent to the label column (icon 18 + gap 10) so
+            // the footnote aligns with the row labels above it
+            // instead of starting at the card edge.
+            padding: const EdgeInsets.only(left: 28, top: 2),
+            child: Text(
+              'Sign-in uses a one-time code sent to this phone. '
+              'Never share that code with anyone.',
+              style: textTheme.bodySmall,
+            ),
           ),
           const SizedBox(height: 6),
+        ],
+      ),
+    );
+  }
+}
+
+/// One account-security fact row: icon, label, value.
+///
+/// Both text columns are tight flex shares (label 4, value 7),
+/// so the value box always ends exactly at the card's right
+/// padding edge and every value shares one right edge. The
+/// previous layout paired a loose Flexible label with a tight
+/// Expanded value at equal flex: RenderFlex hands each flex
+/// child an equal share, the loose label underfills its share
+/// by a label-length-dependent amount, and that slack lands
+/// after the value box, shifting each value left by a
+/// different amount (longest label, value furthest right;
+/// shortest label, value floating mid-card). Tight shares on
+/// both sides remove the slack entirely.
+class _SecurityRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String value;
+
+  const _SecurityRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Icon(icon, size: 18, color: AppColors.primary),
+          const SizedBox(width: 10),
+          Expanded(
+            flex: 4,
+            child: Text(
+              label,
+              // Wrap to two lines at large text scales instead
+              // of truncating the label away while the value
+              // keeps its full width.
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: textTheme.bodyMedium,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 7,
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.end,
+              // One shared value style: same size and height as
+              // the label, semibold, tabular figures, so all
+              // three values sit on one baseline.
+              style: textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
         ],
       ),
     );

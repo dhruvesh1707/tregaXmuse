@@ -142,13 +142,37 @@ class _GalleryViewerState extends State<GalleryViewer> {
         backgroundColor: Colors.transparent,
         elevation: 0,
         iconTheme: const IconThemeData(color: Colors.white),
+        // Espresso backing chips: bare white controls vanish
+        // on light photos.
+        leading: Container(
+          width: 44,
+          height: 44,
+          margin: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: AppColors.espresso.withValues(alpha: 0.55),
+            shape: BoxShape.circle,
+          ),
+          child: IconButton(
+            icon: const Icon(Icons.arrow_back_ios_new),
+            tooltip: 'Back',
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
+        ),
         title: Semantics(
           label: count == 0
               ? ''
               : 'Item ${_index + 1} of $count',
-          child: Text(
-            count == 0 ? '' : '${_index + 1} / $count',
-            style: const TextStyle(color: Colors.white, fontSize: 14),
+          child: Container(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: AppColors.espresso.withValues(alpha: 0.55),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              count == 0 ? '' : '${_index + 1} / $count',
+              style: const TextStyle(color: Colors.white, fontSize: 14),
+            ),
           ),
         ),
         centerTitle: true,

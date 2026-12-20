@@ -450,6 +450,7 @@ class _MyOffersTab extends ConsumerWidget {
                     itemBuilder: (context, i) {
                       final bid = bids[i];
                       return Entrance(
+                        key: ValueKey('bid-offer-${bid.id}'),
                         index: i % 6,
                         child: _MyOfferCard(
                           bid: bid,
@@ -706,6 +707,7 @@ class _OffersReceivedTab extends ConsumerWidget {
                     itemBuilder: (context, i) {
                       final entry = groups.entries.elementAt(i);
                       return Entrance(
+                        key: ValueKey('bid-group-${entry.key}'),
                         index: i % 6,
                         child: _ListingOffersGroup(
                           listingId: entry.key,

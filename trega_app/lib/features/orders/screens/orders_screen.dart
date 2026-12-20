@@ -317,6 +317,7 @@ class _OrdersList extends StatelessWidget {
                       final order =
                           OrderFirestore.fromFirestore(doc.data(), doc.id);
                       return Entrance(
+                        key: ValueKey('order-${order.id}'),
                         index: i % 6,
                         child: _OrderCard(order: order, data: doc.data()),
                       );

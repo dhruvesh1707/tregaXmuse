@@ -95,6 +95,7 @@ class _SupportTicketsScreenState extends ConsumerState<SupportTicketsScreen> {
                   itemBuilder: (context, i) {
                     final ticket = tickets[i];
                     return Entrance(
+                      key: ValueKey('support-ticket-${ticket.id}'),
                       index: i % 8,
                       child: _TicketTile(ticket: ticket),
                     );

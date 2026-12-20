@@ -263,6 +263,7 @@ class _MyListingsScreenState extends ConsumerState<MyListingsScreen> {
                             listing.status != ListingStatus.archived &&
                             listing.acceptedBidId == null;
                     return Entrance(
+                      key: ValueKey('my-listing-${listing.id}'),
                       index: i % 8,
                       child: Slidable(
                       key: ValueKey(listing.id),
