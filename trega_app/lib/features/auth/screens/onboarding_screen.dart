@@ -26,19 +26,19 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       icon: PhosphorIconsRegular.sealCheck,
       title: 'Video-verified listings',
       body:
-          'See the actual product working. Every listing is reviewed by our team before it goes live.',
+          'See the actual product working. Listings pass automated checks, and flagged listings are reviewed by our team before they go live.',
     ),
     (
       icon: PhosphorIconsRegular.lightning,
-      title: 'Sell in 30 seconds',
+      title: 'Sell in minutes',
       body:
-          'Snap a photo & video, add details, set your price. We handle pickup and doorstep delivery.',
+          'Snap a photo & video, add details, set your price. Courier partners pick up from your doorstep and deliver to the buyer.',
     ),
     (
       icon: PhosphorIconsRegular.handshake,
       title: 'Bid smart, buy safe',
       body:
-          'Make offers on gear you love. Secure in-app payments, zero commission on your listings.',
+          'Make offers on gear you love. Secure in-app payments through Cashfree, with seller payouts after delivery.',
     ),
   ];
 

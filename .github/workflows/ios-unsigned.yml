@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +42,14 @@ jobs:
           echo "Using $XCODE"
           sudo xcode-select -s "$XCODE/Contents/Developer"
           xcodebuild -version
+          # App Store Connect refuses uploads not built with Xcode 26
+          # or later (iOS 26 SDK). Fail loudly here instead of at
+          # upload time.
+          XCODE_MAJOR=$(xcodebuild -version | head -1 | sed -E 's/Xcode ([0-9]+).*/\1/')
+          if [ "$XCODE_MAJOR" -lt 26 ]; then
+            echo "Xcode $XCODE_MAJOR is too old for App Store uploads. Need Xcode 26 or later."
+            exit 1
+          fi
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2

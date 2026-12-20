@@ -103,17 +103,21 @@ class AuthService {
 
   Stream<User?> authStateChanges() => _auth.authStateChanges();
 
-  /// Sends an OTP to the given 10-digit Indian phone number.
+  /// Sends an OTP to the given phone number. [countryCode] defaults to
+  /// +91; the login screen lets it be changed so full international
+  /// numbers (including Firebase test numbers used in App Review) can
+  /// be entered.
   ///
   /// Calls [onCodeSent] with the verificationId when the SMS is dispatched.
   /// [onAutoVerified] fires on Android auto-retrieval / instant verification.
   Future<void> sendOtp({
     required String phoneNumber,
+    String countryCode = '+91',
     required void Function(String verificationId, int? resendToken) onCodeSent,
     required void Function(String message) onError,
     void Function(PhoneAuthCredential credential)? onAutoVerified,
   }) async {
-    final fullPhone = '+91$phoneNumber';
+    final fullPhone = '$countryCode$phoneNumber';
     await _auth.verifyPhoneNumber(
       phoneNumber: fullPhone,
       timeout: const Duration(seconds: 60),

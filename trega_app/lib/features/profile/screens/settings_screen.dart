@@ -485,6 +485,16 @@ class _DeleteAccountDialogState extends State<_DeleteAccountDialog> {
           const Text('• Your listings and their photos'),
           const Text('• Your bids, offers and orders'),
           const Text('• Your reviews, reports and notifications'),
+          const Text('• Your support tickets and referral records'),
+          const SizedBox(height: 8),
+          const Text(
+            'Completed order records are kept in anonymized form for '
+            'tax and dispute records, with your personal details '
+            'removed. If an order is still in progress, deletion '
+            'finishes after delivery, the 72 hour support window, '
+            'and settlement.',
+            style: TextStyle(fontSize: 12),
+          ),
           const SizedBox(height: 12),
           CheckboxListTile(
             value: _acknowledged,

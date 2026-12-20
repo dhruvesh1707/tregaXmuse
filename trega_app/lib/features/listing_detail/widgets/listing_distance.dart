@@ -270,6 +270,15 @@ class _ListingDistanceLineState extends State<ListingDistanceLine> {
               ),
           ],
         ),
+        if (_hasApprox && _bucket == null)
+          Padding(
+            padding: const EdgeInsets.only(left: 22, top: 2),
+            child: Text(
+              'Uses your location once to estimate distance. Your exact '
+              'location is not stored or shared.',
+              style: textTheme.bodySmall,
+            ),
+          ),
         if (_bucket != null)
           Padding(
             padding: const EdgeInsets.only(left: 22, top: 2),

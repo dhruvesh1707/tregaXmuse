@@ -880,7 +880,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
           ),
           const SizedBox(height: 8),
           if (hasPickupCoords && !cityEligible) ...[
-            if (distanceKm == null)
+            if (distanceKm == null) ...[
               TregaButton(
                 label: _locating
                     ? 'Checking your distance...'
@@ -888,7 +888,16 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
                 icon: PhosphorIconsRegular.mapPin,
                 secondary: true,
                 onPressed: _locating ? null : _checkDistance,
-              )
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Your location is used only to check Express eligibility '
+                'for this order. Your exact point is not stored.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: AppColors.textSecondary,
+                    ),
+              ),
+            ]
             else
               Text(
                 distanceEligible

@@ -33,59 +33,97 @@ const Map<String, LegalPage> legalPages = {
   'privacy': LegalPage(
     id: 'privacy',
     title: 'Privacy Policy',
-    updated: 'September 2026',
+    updated: 'December 2026',
     icon: PhosphorIconsRegular.shieldCheck,
     sections: [
       LegalSection(
         'Who we are',
         'Trega ("we", "us") operates trega.in and the Trega mobile app, a '
-        'community marketplace for pre-owned gear. This policy explains what '
-        'information we collect, how we use it, and the choices you have.',
+        'second hand marketplace where people in India buy and sell '
+        'pre-owned gear. This policy explains what information we collect, '
+        'how we use it, who we share it with, and the choices you have.',
       ),
       LegalSection(
         'Information we collect',
-        'Account information: your name, phone number, email address and '
-        'profile photo.\n\n'
-        'Identity verification: to keep the marketplace trustworthy, sellers '
-        'and buyers verify with an Aadhaar OTP. Your Aadhaar number is used '
-        'only to request and verify the OTP through our verification '
-        'provider and is never stored on our servers, we keep only a '
-        'one-way fingerprint to prevent the same Aadhaar verifying two '
-        'accounts.\n\n'
-        'Listings and transactions: photos, titles, descriptions, prices, '
-        'pickup and delivery addresses, bids, offers and order history.\n\n'
-        'Payments: processed securely by Cashfree. We never see or store '
-        'your card, UPI or bank account details.\n\n'
-        'Device information: push-notification tokens and basic app '
-        'diagnostics so we can deliver alerts and fix crashes.',
+        'Account information: your name, phone number, email address if you '
+        'add one, and profile photo.\n\n'
+        'Seller verification: every seller verifies with an Aadhaar OTP '
+        'before selling. Buyers do not verify with Aadhaar. Your Aadhaar '
+        'number is sent to our KYC provider, BulkPe, only to run the OTP '
+        'check, and is never stored on our servers. We keep a one-way '
+        'fingerprint so the same Aadhaar cannot verify two accounts, plus '
+        'the verification result and basic identity details the provider '
+        'returns, such as name and date of birth, to confirm eligibility '
+        'and prevent fraud.\n\n'
+        'Listings and transactions: photos, product videos with sound, '
+        'titles, descriptions, prices, serial numbers where we ask for '
+        'them (buyers see only the last 4 characters), photo hashes used '
+        'to spot duplicate listings, offers, bids, and order history.\n\n'
+        'Location: when a seller sets a pickup point, we collect precise '
+        'location with permission. The exact point is stored privately for '
+        'the seller and our team, and is shared only with the courier '
+        'partner for a booked pickup. Buyers see only city and approximate '
+        'distance, never the exact point. When a buyer checks distance or '
+        'Express eligibility, the location is used for that calculation '
+        'and the exact point is not stored. We also send your PIN code to '
+        'a public PIN code lookup service to fill in city and state.\n\n'
+        'Addresses and contact details for orders: pickup and delivery '
+        'names, phone numbers, and addresses, shared with the courier '
+        'partner so they can collect and deliver.\n\n'
+        'Payments and payouts: payments are processed by Cashfree, and we '
+        'never see or store your card details. Sellers add a payout UPI ID '
+        'so we can pay them after a sale, and referral earners add a '
+        'payout UPI ID when a reward becomes payable. We store those UPI '
+        'IDs and payout records.\n\n'
+        'Support and referrals: support tickets and photos you send us, '
+        'dispute reports and evidence photos, ratings, saved searches, '
+        'recently viewed items, and referral records.\n\n'
+        'Device and diagnostics: push notification tokens, app activity '
+        'events such as listing created and offer made (recorded with '
+        'categories and price ranges, not your personal text), and crash '
+        'and performance reports, through Google Firebase.',
       ),
       LegalSection(
         'How we use your information',
-        'To operate the marketplace: creating listings, placing bids, '
-        'processing orders and arranging doorstep pickup and delivery. To '
-        'verify identity, prevent fraud and abuse, process payments, send '
-        'transactional notifications, and improve the app.',
+        'To operate the marketplace: creating listings, placing offers, '
+        'processing orders, booking courier pickup and delivery, and '
+        'tracking orders. To verify sellers, prevent fraud and abuse, '
+        'process payments and payouts, send notifications about your '
+        'activity, answer support requests, and improve the app. We do '
+        'not use this data for advertising tracking across other apps or '
+        'websites.',
       ),
       LegalSection(
         'Sharing your information',
-        'We share data only with the service providers needed to run Trega: '
-        'Google Firebase (hosting, database and notifications), Cashfree '
-        '(payments) and our KYC provider (Aadhaar OTP verification). We '
-        'also disclose information when required by law. We never sell your '
-        'personal data.',
+        'We share data only with the providers needed to run Trega, and '
+        'only the data each one needs: Google Firebase for hosting, '
+        'database, notifications, analytics and crash reporting. Cashfree '
+        'for payments. Shiprocket and its courier partners for pickup and '
+        'delivery, who receive the names, phone numbers, and addresses '
+        'for booked orders. BulkPe for seller Aadhaar OTP verification. '
+        'We also disclose information when required by law. We never sell '
+        'your personal data, and our providers are required to protect it '
+        'to the same standard as this policy.',
       ),
       LegalSection(
-        'Data retention',
-        'We keep your account data while your account is active. Verification '
-        'fingerprints are retained to enforce the one-Aadhaar-per-account '
-        'rule. You can request deletion of your account and data at any '
-        'time through Help & Support.',
+        'Data retention and deletion',
+        'We keep your account data while your account is active. You can '
+        'delete your account and data in the app at any time: go to '
+        'Settings, Danger zone, Delete account, and confirm. Deletion '
+        'removes your account, profile, listings and their media, support '
+        'tickets, referral records, and verification data. If an order is '
+        'still in progress, deletion completes once that order and its '
+        'support window close, and the app will tell you. Records of '
+        'completed transactions are kept in anonymized form where tax, '
+        'dispute, and fraud rules require it, with personal details '
+        'removed. One-way identity hashes for banned accounts are kept so '
+        'a ban cannot be escaped by deleting and rejoining.',
       ),
       LegalSection(
         'Your rights',
         'You may access, correct or delete your personal information, and '
-        'withdraw consent for optional processing, by contacting us. We '
-        'respond to requests within 30 days.',
+        'withdraw consent for optional processing, in the app or by '
+        'contacting us. We respond to requests within 30 days.',
       ),
       LegalSection(
         "Children's privacy",
@@ -94,8 +132,8 @@ const Map<String, LegalPage> legalPages = {
       ),
       LegalSection(
         'Changes to this policy',
-        'We may update this policy from time to time. Material changes will '
-        'be notified in the app.',
+        'We may update this policy from time to time. Material changes '
+        'will be notified in the app.',
       ),
       LegalSection(
         'Contact us',
@@ -106,7 +144,7 @@ const Map<String, LegalPage> legalPages = {
   'terms': LegalPage(
     id: 'terms',
     title: 'Terms of Service',
-    updated: 'September 2026',
+    updated: 'December 2026',
     icon: PhosphorIconsRegular.handshake,
     sections: [
       LegalSection(
@@ -142,15 +180,28 @@ const Map<String, LegalPage> legalPages = {
       ),
       LegalSection(
         'Pickup and delivery',
-        'Trega arranges doorstep pickup from the seller and delivery to the '
-        'buyer. Both parties must be reachable and available at the '
-        'scheduled slot; missed slots may lead to order cancellation.',
+        'After payment, Trega books a courier partner to pick up the item '
+        'from the seller and deliver it to the buyer, and both sides can '
+        'track the order in the app. Both parties must be reachable and '
+        'available at the scheduled slot; missed slots may lead to order '
+        'cancellation.',
       ),
       LegalSection(
         'Prohibited items',
         'Stolen goods, counterfeit items, weapons, hazardous materials, '
         'and anything illegal under Indian law may not be listed. Such '
         'listings are removed and the account may be suspended.',
+      ),
+      LegalSection(
+        'Community standards',
+        'Trega has no tolerance for objectionable content or abusive '
+        'behavior. Listings, photos, videos, and rating text must not be '
+        'offensive, harassing, or misleading. You can report a listing in '
+        'the app, and you can report abusive behavior through Help & '
+        'Support. We act on reports within 24 hours: content that breaks '
+        'these terms is removed, and accounts that abuse other users are '
+        'suspended or banned, including repeat offenders. By listing or '
+        'rating, you confirm your content follows these standards.',
       ),
       LegalSection(
         'Fair use',
@@ -179,7 +230,7 @@ const Map<String, LegalPage> legalPages = {
   'refund': LegalPage(
     id: 'refund',
     title: 'Refund & Cancellation Policy',
-    updated: 'September 2026',
+    updated: 'December 2026',
     icon: PhosphorIconsRegular.wallet,
     sections: [
       LegalSection(
@@ -209,7 +260,7 @@ const Map<String, LegalPage> legalPages = {
       LegalSection(
         'Refund timelines',
         'Approved refunds are returned to the original payment method '
-        'within 5–7 business days through our payment partner, Cashfree. '
+        'within 5 to 7 business days through our payment partner, Cashfree. '
         'Bank processing times may vary.',
       ),
       LegalSection(
@@ -223,7 +274,7 @@ const Map<String, LegalPage> legalPages = {
   'about': LegalPage(
     id: 'about',
     title: 'About Trega',
-    updated: 'September 2026',
+    updated: 'December 2026',
     icon: PhosphorIconsRegular.info,
     sections: [
       LegalSection(
@@ -234,22 +285,25 @@ const Map<String, LegalPage> legalPages = {
       ),
       LegalSection(
         'How it works',
-        'Snap your item with your camera and list it in under a minute. '
-        'Buyers place structured offers, you accept the best one, the buyer '
-        'pays securely, and we arrange doorstep pickup and delivery.',
+        'Snap your item with your camera, record a short video of it '
+        'working, and list it in minutes. Buyers place structured offers, '
+        'you accept the best one, the buyer pays securely, and a courier '
+        'partner picks the item up from your doorstep and delivers it to '
+        'the buyer, with tracking in the app.',
       ),
       LegalSection(
         'Built on trust',
         'Every seller is Aadhaar-verified, payments run through '
-        'Cashfree\'s secure gateway, and our review team moderates listings '
-        ', so you can trade pre-owned with confidence.',
+        'Cashfree\'s secure gateway, listings pass automated checks with '
+        'flagged listings reviewed by our team, so you can trade '
+        'pre-owned with confidence.',
       ),
     ],
   ),
   'contact': LegalPage(
     id: 'contact',
     title: 'Contact Us',
-    updated: 'September 2026',
+    updated: 'December 2026',
     icon: PhosphorIconsRegular.envelope,
     sections: [
       LegalSection(

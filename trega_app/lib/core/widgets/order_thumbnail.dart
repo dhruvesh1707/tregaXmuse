@@ -1,8 +1,8 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
 
 import '../theme/app_colors.dart';
+import 'trega_network_image.dart';
 
 /// Small rounded thumbnail for order surfaces (order list cards, order
 /// tracking), 48px like a profile pic. Decoded small; no disk-cache cap
@@ -18,7 +18,7 @@ class OrderThumbnail extends StatelessWidget {
     if (photoUrl == null) return _fallback();
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
-      child: CachedNetworkImage(
+      child: TregaNetworkImage(
         imageUrl: photoUrl!,
         width: 48,
         height: 48,

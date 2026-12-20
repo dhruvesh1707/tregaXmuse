@@ -1,4 +1,3 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,6 +12,7 @@ import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/no_internet_state.dart';
 import '../../../core/widgets/rating_stars.dart';
 import '../../../core/widgets/trega_app_bar.dart';
+import '../../../core/widgets/trega_network_image.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 
 /// Who left a rating, from the receiver point of view.
@@ -198,7 +198,7 @@ class _RatingListingLine extends ConsumerWidget {
             if (photo != null)
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
-                child: CachedNetworkImage(
+                child: TregaNetworkImage(
                   imageUrl: photo,
                   width: 36,
                   height: 36,

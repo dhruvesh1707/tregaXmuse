@@ -1,10 +1,10 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/trega_button.dart';
+import '../../../core/widgets/trega_network_image.dart';
 
 /// Poster-first player for a listing video.
 ///
@@ -139,7 +139,7 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
                   // Decorative: the play button label carries
                   // the meaning.
                   ExcludeSemantics(
-                    child: CachedNetworkImage(
+                    child: TregaNetworkImage(
                     imageUrl: poster,
                     fit: BoxFit.cover,
                     placeholder: (context, url) =>

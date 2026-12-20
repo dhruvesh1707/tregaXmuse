@@ -17,6 +17,7 @@ import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_button.dart';
 import '../../home/screens/home_screen.dart';
+import '../../profile/screens/legal/legal_page_screen.dart';
 import 'profile_setup_screen.dart';
 
 /// Phone + OTP sign-in backed by Firebase Authentication.
@@ -47,6 +48,7 @@ class PhoneAuthScreen extends ConsumerStatefulWidget {
 class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
     with SingleTickerProviderStateMixin {
   final _phoneController = TextEditingController();
+  final _countryCodeController = TextEditingController(text: '+91');
   final _otpController = TextEditingController();
 
   bool _otpSent = false;
@@ -73,6 +75,7 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
   void dispose() {
     _shakeController.dispose();
     _phoneController.dispose();
+    _countryCodeController.dispose();
     _otpController.dispose();
     super.dispose();
   }
@@ -96,7 +99,15 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
     final pending = await AuthService.loadPendingVerification();
     if (pending == null || !mounted) return;
     setState(() {
-      _phoneController.text = pending.phoneNumber;
+      // Pending attempts store "code digits" (older builds stored
+      // digits only, always +91).
+      final parts = pending.phoneNumber.split(' ');
+      if (parts.length == 2) {
+        _countryCodeController.text = parts[0];
+        _phoneController.text = parts[1];
+      } else {
+        _phoneController.text = pending.phoneNumber;
+      }
       if (pending.verificationId != null) {
         _otpSent = true;
         _verificationId = pending.verificationId;
@@ -108,10 +119,17 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
 
   Future<void> _sendOtp() async {
     final phone = _phoneController.text.trim();
-    if (phone.length != 10) {
-      setState(() => _error = 'Enter a valid 10-digit mobile number.');
+    final codeDigits =
+        _countryCodeController.text.replaceAll(RegExp(r'[^0-9]'), '');
+    final countryCode = '+$codeDigits';
+    final validLength = countryCode == '+91'
+        ? phone.length == 10
+        : phone.length >= 6 && codeDigits.length + phone.length <= 15;
+    if (codeDigits.isEmpty || codeDigits.length > 3 || !validLength) {
+      setState(() => _error = 'Enter a valid mobile number.');
       return;
     }
+    final pendingPhone = '$countryCode $phone';
     setState(() {
       _loading = true;
       _error = null;
@@ -122,17 +140,18 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
     // Remember the attempt BEFORE Firebase runs: on iOS the reCAPTCHA can
     // appear immediately, and if the OS kills the app while it is up there
     // is no verificationId yet to resume with.
-    await AuthService.savePendingAttempt(phoneNumber: phone);
+    await AuthService.savePendingAttempt(phoneNumber: pendingPhone);
 
     final auth = ref.read(authServiceProvider);
     await auth.sendOtp(
       phoneNumber: phone,
+      countryCode: countryCode,
       onCodeSent: (verificationId, _) {
         // Persist before touching UI: the app may be backgrounded/killed
         // while the user completes the reCAPTCHA challenge.
         AuthService.savePendingVerification(
           verificationId: verificationId,
-          phoneNumber: phone,
+          phoneNumber: pendingPhone,
         );
         if (!mounted) return;
         setState(() {
@@ -172,10 +191,16 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
     });
     try {
       final auth = ref.read(authServiceProvider);
+      final digits = _phoneController.text.trim();
+      final codeDigits =
+          _countryCodeController.text.replaceAll(RegExp(r'[^0-9]'), '');
       final result = await auth.verifyOtp(
         verificationId: _verificationId!,
         smsCode: code,
-        phoneNumber: _phoneController.text.trim(),
+        // Keep the stored phone format for Indian numbers (10 digits,
+        // as existing accounts have); other country codes store the
+        // full international number.
+        phoneNumber: codeDigits == '91' ? digits : '+$codeDigits$digits',
       );
       // Success motion before navigating: tint the OTP fields green and
       // show the success check overlay for 800ms so the user sees the
@@ -348,7 +373,7 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                       const SizedBox(height: 8),
                       Text(
                         _otpSent
-                            ? 'We sent a 6-digit code to +91 ${_phoneController.text}'
+                            ? 'We sent a 6-digit code to ${_countryCodeController.text} ${_phoneController.text}'
                             : 'Sign in with your phone number to buy, sell and bid.',
                         style: Theme.of(context)
                             .textTheme
@@ -378,18 +403,43 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               if (!_otpSent)
-                                TextField(
-                                  controller: _phoneController,
-                                  keyboardType: TextInputType.phone,
-                                  inputFormatters: [
-                                    FilteringTextInputFormatter.digitsOnly,
-                                    LengthLimitingTextInputFormatter(10),
+                                Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.start,
+                                  children: [
+                                    SizedBox(
+                                      width: 84,
+                                      child: TextField(
+                                        controller: _countryCodeController,
+                                        keyboardType: TextInputType.phone,
+                                        inputFormatters: [
+                                          FilteringTextInputFormatter.allow(
+                                              RegExp(r'[0-9+]')),
+                                          LengthLimitingTextInputFormatter(4),
+                                        ],
+                                        decoration: const InputDecoration(
+                                          labelText: 'Code',
+                                          hintText: '+91',
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: TextField(
+                                        controller: _phoneController,
+                                        keyboardType: TextInputType.phone,
+                                        inputFormatters: [
+                                          FilteringTextInputFormatter
+                                              .digitsOnly,
+                                          LengthLimitingTextInputFormatter(12),
+                                        ],
+                                        decoration: const InputDecoration(
+                                          labelText: 'Phone number',
+                                          hintText: '98765 43210',
+                                        ),
+                                      ),
+                                    ),
                                   ],
-                                  decoration: const InputDecoration(
-                                    labelText: 'Phone number',
-                                    prefixText: '+91 ',
-                                    hintText: '98765 43210',
-                                  ),
                                 )
                               else
                                 AnimatedBuilder(
@@ -524,10 +574,57 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                           ),
                         ),
                         const Spacer(),
-                        Text(
-                          'By continuing you agree to our Terms of Service and Privacy Policy.',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodySmall,
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              'By continuing you agree to our ',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            InkWell(
+                              onTap: () => Navigator.of(context).pushNamed(
+                                LegalPageScreen.routeName,
+                                arguments: const LegalPageArgs('terms'),
+                              ),
+                              child: Text(
+                                'Terms of Service',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      color: AppColors.primary,
+                                      fontWeight: FontWeight.w700,
+                                      decoration: TextDecoration.underline,
+                                    ),
+                              ),
+                            ),
+                            Text(
+                              ' and ',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            InkWell(
+                              onTap: () => Navigator.of(context).pushNamed(
+                                LegalPageScreen.routeName,
+                                arguments: const LegalPageArgs('privacy'),
+                              ),
+                              child: Text(
+                                'Privacy Policy',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(
+                                      color: AppColors.primary,
+                                      fontWeight: FontWeight.w700,
+                                      decoration: TextDecoration.underline,
+                                    ),
+                              ),
+                            ),
+                            Text(
+                              '.',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
                         ),
                       ],
                     ),

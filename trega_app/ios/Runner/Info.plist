@@ -67,11 +67,19 @@
 			<string>UIInterfaceOrientationLandscapeRight</string>
 		</array>
 		<key>NSCameraUsageDescription</key>
-		<string>Trega needs camera access so you can photograph the items you want to sell.</string>
+		<string>Trega uses the camera to take photos and record a short video of the item you are selling, and to add a profile photo or evidence photos for orders and support.</string>
 		<key>NSPhotoLibraryUsageDescription</key>
-		<string>Trega needs photo library access so you can choose a profile photo from your gallery.</string>
+		<string>Trega lets you choose photos from your library for your profile photo, order evidence, and support messages.</string>
 		<key>NSLocationWhenInUseUsageDescription</key>
-		<string>Trega uses your location only when you tap Use my location, so the courier can find the exact pickup point for the item you are selling. Buyers never see your exact location.</string>
+		<string>Trega uses your location only when you tap to share it: to set the exact pickup point for an item you are selling, to show your rough distance to a seller, and to check Express delivery eligibility. Buyers never see your exact location.</string>
+		<key>NSMicrophoneUsageDescription</key>
+		<string>Trega uses the microphone only while you record a product video, so buyers can hear the item working.</string>
+		<key>ITSAppUsesNonExemptEncryption</key>
+		<false/>
+		<key>UIBackgroundModes</key>
+		<array>
+			<string>remote-notification</string>
+		</array>
 		<key>CFBundleURLTypes</key>
 		<array>
 			<dict>
