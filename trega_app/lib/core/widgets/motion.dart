@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:trega/core/icons/phosphor_icons.dart';
 import 'package:flutter/services.dart';
 
@@ -16,11 +15,31 @@ import '../theme/app_theme.dart';
 /// Durations are deliberately short, motion should feel snappy on
 /// low-end devices, never decorative-slow.
 
+/// Entrance keys that already played this session.
+///
+/// Scroll views dispose items that leave the cache extent and
+/// rebuild them on the way back. Without a memory of what already
+/// played, every rebuild restarts the fade from invisible, which
+/// reads as scroll flicker: cards ghost in and out mid-scroll.
+/// Keyed entrances record themselves here and render settled on
+/// any later rebuild. The set is capped; clearing it only costs
+/// one replay per key, never correctness.
+final Set<Key> _playedEntranceKeys = <Key>{};
+
+bool _entranceAlreadyPlayed(Key? key) =>
+    key != null && _playedEntranceKeys.contains(key);
+
+void _markEntrancePlayed(Key? key) {
+  if (key == null) return;
+  if (_playedEntranceKeys.length > 800) _playedEntranceKeys.clear();
+  _playedEntranceKeys.add(key);
+}
+
 /// Fades + rises its child in once, the first time it is built.
 ///
 /// Give grid items an index-based [delay] for a staggered entrance.
-/// Replays only if the element itself is rebuilt from scratch (e.g.
-/// navigating back to the feed), which is the desired behaviour.
+/// Keyed instances play once per session: a scroll rebuild with
+/// the same key renders settled instead of replaying the fade.
 class FadeSlideIn extends StatefulWidget {
   final Widget child;
   final Duration delay;
@@ -53,6 +72,11 @@ class _FadeSlideInState extends State<FadeSlideIn>
   @override
   void initState() {
     super.initState();
+    if (_entranceAlreadyPlayed(widget.key)) {
+      _controller.value = 1;
+      return;
+    }
+    _markEntrancePlayed(widget.key);
     if (widget.delay == Duration.zero) {
       _controller.forward();
     } else {
@@ -337,15 +361,27 @@ abstract final class TregaHaptics {
 }
 
 
-/// Premium staggered entrance: fade + gentle rise, driven by flutter_animate.
+/// Premium staggered entrance: fade + gentle rise.
 ///
 /// Pass the item [index] inside lists/grids for the signature staggered
 /// cascade. The per-item [baseDelay] step is small (55ms) so the first
 /// items appear almost immediately, lists feel alive, never slow.
 ///
+/// The stagger is capped at five steps. Scroll views build items
+/// lazily as they near the viewport, so an uncapped index delay
+/// leaves deep items invisible for most of a second and then
+/// ghosts them in mid-scroll, which reads as flicker. Items past
+/// the first screenful appear promptly instead.
+///
+/// Keyed instances play once per session (see [_playedEntranceKeys]):
+/// when a scroll view disposes and rebuilds an item, the rebuild
+/// renders settled rather than replaying the fade. Give list and
+/// grid items a stable ValueKey (listing id, tile title) so the
+/// memory can match them across rebuilds.
+///
 /// This is the standard entrance for feed cards, list rows and grid tiles.
 /// [FadeSlideIn] is kept for one-off entrances that predate this helper.
-class Entrance extends StatelessWidget {
+class Entrance extends StatefulWidget {
   final Widget child;
   final int index;
   final Duration baseDelay;
@@ -360,19 +396,70 @@ class Entrance extends StatelessWidget {
   });
 
   @override
+  State<Entrance> createState() => _EntranceState();
+}
+
+class _EntranceState extends State<Entrance>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: widget.duration,
+  );
+
+  // The fade finishes at about 320ms of the 450ms rise, matching
+  // the earlier two-effect timing.
+  late final Animation<double> _opacity = Tween<double>(
+    begin: 0,
+    end: 1,
+  ).animate(
+    CurvedAnimation(
+      parent: _controller,
+      curve: const Interval(0, 0.72, curve: Curves.easeOutCubic),
+    ),
+  );
+  late final Animation<Offset> _offset = Tween<Offset>(
+    begin: const Offset(0, 0.14),
+    end: Offset.zero,
+  ).animate(
+    CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (_entranceAlreadyPlayed(widget.key)) {
+      _controller.value = 1;
+      return;
+    }
+    _markEntrancePlayed(widget.key);
+    final steps = widget.index < 0
+        ? 0
+        : (widget.index > 5 ? 5 : widget.index);
+    final delay = widget.baseDelay * steps;
+    if (delay == Duration.zero) {
+      _controller.forward();
+    } else {
+      Future.delayed(delay, () {
+        if (mounted) _controller.forward();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return child
-        .animate(delay: baseDelay * index)
-        .fadeIn(
-          duration: const Duration(milliseconds: 320),
-          curve: Curves.easeOutCubic,
-        )
-        .slideY(
-          begin: 0.14,
-          end: 0,
-          duration: duration,
-          curve: Curves.easeOutCubic,
-        );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return widget.child;
+    }
+    return FadeTransition(
+      opacity: _opacity,
+      child: SlideTransition(position: _offset, child: widget.child),
+    );
   }
 }
 

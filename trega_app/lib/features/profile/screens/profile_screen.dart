@@ -274,7 +274,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                               .pushNamed(WishlistScreen.routeName),
                         ),
                         _MenuTile(
-                            index: 12,
+                            index: 5,
                           icon: PhosphorIconsRegular.bell,
                           title: 'Saved searches',
                           subtitle: 'Alerts for new matching listings',
@@ -315,7 +315,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           child: ReceivedRatingsList(uid: uid, limit: 3),
                         ),
                         _MenuTile(
-                            index: 5,
+                            index: 6,
                           icon: PhosphorIconsRegular.gear,
                           title: 'Settings',
                           onTap: () => Navigator.of(context)
@@ -323,7 +323,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                                   SettingsScreen.routeName,),
                         ),
                         _MenuTile(
-                            index: 6,
+                            index: 7,
                           icon: PhosphorIconsRegular.question,
                           title: 'Help & Support',
                           onTap: () => Navigator.of(context)
@@ -340,7 +340,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                                 .where((t) => t.unreadForUser)
                                 .length;
                             return _MenuTile(
-                              index: 14,
+                              index: 8,
                               icon: PhosphorIconsRegular.headset,
                               title: 'My support tickets',
                               subtitle: unread > 0
@@ -357,7 +357,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           },
                         ),
                         _MenuTile(
-                          index: 15,
+                          index: 9,
                           icon: PhosphorIconsRegular.wallet,
                           title: 'Refer and earn',
                           subtitle:
@@ -366,7 +366,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                               .pushNamed(ReferralScreen.routeName),
                         ),
                         _MenuTile(
-                            index: 13,
+                            index: 10,
                           icon: PhosphorIconsRegular.shieldCheck,
                           title: 'How Trega keeps you safe',
                           subtitle: 'KYC, protected payment, disputes',
@@ -390,7 +390,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           ),
                         ),
                         _MenuTile(
-                            index: 7,
+                            index: 11,
                           icon: PhosphorIconsRegular.shieldCheck,
                           title: 'Privacy Policy',
                           onTap: () => Navigator.of(context).pushNamed(
@@ -400,7 +400,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           ),
                         ),
                         _MenuTile(
-                            index: 8,
+                            index: 12,
                           icon: PhosphorIconsRegular.handshake,
                           title: 'Terms of Service',
                           onTap: () => Navigator.of(context).pushNamed(
@@ -410,7 +410,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           ),
                         ),
                         _MenuTile(
-                            index: 9,
+                            index: 13,
                           icon: PhosphorIconsRegular.wallet,
                           title: 'Refund & Cancellation',
                           onTap: () => Navigator.of(context).pushNamed(
@@ -420,7 +420,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           ),
                         ),
                         _MenuTile(
-                            index: 10,
+                            index: 14,
                           icon: PhosphorIconsRegular.info,
                           title: 'About Trega',
                           onTap: () => Navigator.of(context).pushNamed(
@@ -430,7 +430,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                           ),
                         ),
                         _MenuTile(
-                            index: 11,
+                            index: 15,
                           icon: PhosphorIconsRegular.envelope,
                           title: 'Contact Us',
                           onTap: () => Navigator.of(context).pushNamed(
@@ -494,6 +494,12 @@ class _AccountSecurityCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    // One shared style for every value in the card, tabular
+    // figures so digits share a baseline and width across rows.
+    final valueStyle = textTheme.bodyMedium?.copyWith(
+      fontWeight: FontWeight.w600,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     Widget row(IconData icon, String label, String value) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
@@ -501,17 +507,28 @@ class _AccountSecurityCard extends StatelessWidget {
           children: [
             Icon(icon, size: 18, color: AppColors.primary),
             const SizedBox(width: 10),
-            Text(label, style: textTheme.bodyMedium),
-            const Spacer(),
             Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodyMedium,
+              ),
+            ),
+            const SizedBox(width: 12),
+            // Expanded (tight) with end-aligned text puts every
+            // value on the same right edge. The old Spacer plus
+            // loose Flexible pair split the free space between
+            // the spacer and a shrink-wrapped value box, so each
+            // value ended at a different x depending on its
+            // length (Verified floated mid-card).
+            Expanded(
               child: Text(
                 value,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.end,
-                style: textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
+                style: valueStyle,
               ),
             ),
           ],
@@ -644,6 +661,9 @@ class _MenuTile extends StatelessWidget {
         ),
       );
     return Entrance(
+      // Stable key per tile: the entrance plays once, scroll
+      // rebuilds render settled instead of ghosting mid-scroll.
+      key: ValueKey('profile-menu-$title'),
       index: index,
       // Press feedback only when tappable, never a tap target of its own.
       child: onTap == null ? tile : Pressable(child: tile),

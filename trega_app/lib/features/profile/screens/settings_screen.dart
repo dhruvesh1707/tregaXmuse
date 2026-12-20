@@ -328,7 +328,10 @@ class SettingsScreen extends ConsumerWidget {
                                 color: AppColors.primary,),
                             title: const Text('Payout UPI ID'),
                             subtitle: Text(
-                              upi ?? 'Not set, add it to receive payouts',),
+                              upi ?? 'Not set, add it to receive payouts',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                             trailing: const Icon(PhosphorIconsRegular.caretRight,
                                 color: AppColors.textSecondary,),
                             onTap: () =>
@@ -371,7 +374,10 @@ class SettingsScreen extends ConsumerWidget {
                         color: AppColors.primary,),
                     title: Text('Trega'),
                     subtitle: Text(
-                        'Version 1.0.0 • India’s marketplace for pre-owned gear',),
+                      'Version 1.0.0 • India’s marketplace for pre-owned gear',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
                 _settingsGroup(

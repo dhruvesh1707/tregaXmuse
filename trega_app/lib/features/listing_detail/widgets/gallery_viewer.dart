@@ -66,20 +66,37 @@ class _GalleryViewerState extends State<GalleryViewer> {
 
   PhotoViewGalleryPageOptions _pageOptions(BuildContext context, int i) {
     if (widget.hasVideo && i == 0) {
-      final width = MediaQuery.of(context).size.width;
       return PhotoViewGalleryPageOptions.customChild(
         // The video keeps its own tap handling (play, pause, scrub),
         // so gallery zoom gestures stay off this slide.
         disableGestures: true,
-        childSize: Size(width, width * 9 / 16),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: ListingVideoCard(
-            videoUrl: widget.videoUrl!,
-            posterUrl: widget.videoPosterUrl,
-            fallbackImageUrl:
-                widget.imageUrls.isEmpty ? null : widget.imageUrls.first,
-            durationSec: widget.videoDurationSec,
+        // The child claims the full viewport and centers the
+        // card itself. The old childSize guessed the video box
+        // alone (width by 9/16), but the card also carries a
+        // heading and a caption, so PhotoView centered the
+        // wrong box: the card sat low, the heading clipped at
+        // the top in dark text on the espresso backdrop, and
+        // the caption landed on the page dots.
+        childSize: MediaQuery.sizeOf(context),
+        child: SafeArea(
+          child: Padding(
+            // Top clears the app bar; bottom clears the page
+            // dots and the home indicator.
+            padding: const EdgeInsets.fromLTRB(16, 56, 16, 64),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                ListingVideoCard(
+                  videoUrl: widget.videoUrl!,
+                  posterUrl: widget.videoPosterUrl,
+                  fallbackImageUrl: widget.imageUrls.isEmpty
+                      ? null
+                      : widget.imageUrls.first,
+                  durationSec: widget.videoDurationSec,
+                  onDarkBackground: true,
+                ),
+              ],
+            ),
           ),
         ),
       );

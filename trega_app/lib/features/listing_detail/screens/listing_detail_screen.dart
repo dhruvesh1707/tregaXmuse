@@ -637,11 +637,23 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                           ...product.specs.entries.map(
                       (e) => Padding(
                         padding:
-                            const EdgeInsets.symmetric(vertical: 4),
+                            const EdgeInsets.symmetric(vertical: 6),
                         child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            // Both sides are flex shares of the
+                            // card width, so the label always
+                            // keeps a sane minimum width and
+                            // wraps by word. The old layout gave
+                            // the value unbounded intrinsic
+                            // width first: a long value starved
+                            // the label to one letter per line
+                            // and overflowed the card edge.
                             Expanded(
+                              flex: 4,
                               child: Text(e.key,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: Theme.of(context)
                                       .textTheme
                                       .bodyMedium
@@ -649,12 +661,19 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
                                           color:
                                               AppColors.textSecondary,),),
                             ),
-                            Text(e.value,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .bodyMedium
-                                    ?.copyWith(
-                                        fontWeight: FontWeight.w600,),),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              flex: 6,
+                              child: Text(e.value,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.end,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(
+                                          fontWeight: FontWeight.w600,),),
+                            ),
                           ],
                         ),
                       ),
@@ -1009,6 +1028,8 @@ class _SellerInfo extends ConsumerWidget {
                           completedSales: seller?.completedSales ?? 0,
                           memberSince: memberSince,
                         ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                       if (kycVerified) ...[

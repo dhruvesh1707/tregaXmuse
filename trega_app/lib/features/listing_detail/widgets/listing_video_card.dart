@@ -28,12 +28,18 @@ class ListingVideoCard extends StatefulWidget {
   /// Stored duration, shown before the player loads.
   final int? durationSec;
 
+  /// True when the card sits on the espresso gallery backdrop
+  /// instead of the cream detail sheet. Heading and caption
+  /// switch to light colors so they stay readable on dark.
+  final bool onDarkBackground;
+
   const ListingVideoCard({
     super.key,
     required this.videoUrl,
     this.posterUrl,
     this.fallbackImageUrl,
     this.durationSec,
+    this.onDarkBackground = false,
   });
 
   @override
@@ -118,18 +124,36 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
         : widget.fallbackImageUrl;
     final storedDuration = widget.durationSec;
 
+    final onDark = widget.onDarkBackground;
+    // Cap the video height so a portrait recording cannot push
+    // the heading and caption off the gallery viewport. The
+    // aspect ratio is preserved; width shrinks to fit the cap.
+    final maxVideoHeight = MediaQuery.sizeOf(context).height * 0.62;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
           'Watch the item video',
-          style: Theme.of(context).textTheme.titleMedium,
+          style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                color: onDark ? Colors.white : null,
+              ),
         ),
         const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(24),
-          child: AspectRatio(
-            aspectRatio: ready ? controller.value.aspectRatio : 16 / 9,
+        // Row centering, not Center/Align: the Column gives
+        // unbounded height, and the row keeps a height-capped
+        // portrait video centered in the card width.
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Flexible(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxVideoHeight),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(24),
+                  child: AspectRatio(
+                    aspectRatio:
+                        ready ? controller.value.aspectRatio : 16 / 9,
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -265,21 +289,36 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
                             ],
                           ),
                         ),
-                        VideoProgressIndicator(
-                          controller,
-                          allowScrubbing: true,
-                          colors: const VideoProgressColors(
-                            playedColor: AppColors.accent,
-                            bufferedColor: Colors.white38,
-                            backgroundColor: Colors.white24,
+                        // Inset from the rounded corners and the
+                        // bottom edge so the scrub bar never
+                        // touches the card edge or the home
+                        // indicator zone in the gallery.
+                        Padding(
+                          padding:
+                              const EdgeInsets.fromLTRB(12, 2, 12, 8),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(999),
+                            child: VideoProgressIndicator(
+                              controller,
+                              allowScrubbing: true,
+                              colors: const VideoProgressColors(
+                                playedColor: AppColors.accent,
+                                bufferedColor: Colors.white38,
+                                backgroundColor: Colors.white24,
+                              ),
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
-              ],
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
+          ],
         ),
         if (_error != null) ...[
           const SizedBox(height: 8),
@@ -317,7 +356,9 @@ class _ListingVideoCardState extends State<ListingVideoCard> {
         Text(
           'Shot by the seller. Check the item matches this video '
           'when it arrives.',
-          style: Theme.of(context).textTheme.bodySmall,
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: onDark ? AppColors.onEspressoSecondary : null,
+              ),
         ),
       ],
     );

@@ -95,6 +95,9 @@ class TregaNetworkImage extends StatelessWidget {
       fit: fit,
       width: width,
       height: height,
+      // Keep the previous frame on screen while a rebuilt image
+      // resolves again, instead of flashing the placeholder.
+      gaplessPlayback: true,
       cacheWidth: memCacheWidth,
       cacheHeight: memCacheHeight,
       loadingBuilder: (context, child, loadingProgress) {
@@ -118,19 +121,58 @@ class TregaNetworkImage extends StatelessWidget {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final image = CachedNetworkImage(
+  Widget _cachedImage(BuildContext context, {int? decodeWidth}) {
+    return CachedNetworkImage(
       imageUrl: imageUrl,
       fit: fit,
       width: width,
       height: height,
-      memCacheWidth: memCacheWidth,
+      // Decode at display size when the caller did not pick one:
+      // full camera resolution decodes jank the scroll and can
+      // flash while the oversized bitmap lands.
+      memCacheWidth: memCacheWidth ?? decodeWidth,
       memCacheHeight: memCacheHeight,
+      // No fade replay. The package default fades every mount in
+      // over 500ms from the placeholder, so a cached photo
+      // rebuilt by a scroll view flashes shimmer, then fades,
+      // every time it re-enters. Cached photos render settled;
+      // first loads still show the placeholder until ready.
+      fadeInDuration: Duration.zero,
+      fadeOutDuration: Duration.zero,
+      useOldImageOnUrlChange: true,
       imageBuilder: imageBuilder,
       placeholder: placeholder,
       errorWidget: (context, url, error) => _fallback(context, error),
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final needsDecodeSize = memCacheWidth == null && memCacheHeight == null;
+    final Widget image;
+    if (!needsDecodeSize) {
+      image = _cachedImage(context);
+    } else if (width != null && width!.isFinite) {
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      image = _cachedImage(
+        context,
+        decodeWidth: (width! * dpr).round().clamp(100, 1600),
+      );
+    } else {
+      // No explicit width: decode for the space the parent
+      // actually gives this image, measured once per layout.
+      image = LayoutBuilder(
+        builder: (context, constraints) {
+          int? decodeWidth;
+          if (constraints.maxWidth.isFinite) {
+            final dpr = MediaQuery.devicePixelRatioOf(context);
+            decodeWidth =
+                (constraints.maxWidth * dpr).round().clamp(100, 1600);
+          }
+          return _cachedImage(context, decodeWidth: decodeWidth);
+        },
+      );
+    }
     final label = semanticLabel;
     if (label == null) return image;
     return Semantics(

@@ -581,6 +581,9 @@ class _CategoryRail extends StatelessWidget {
         itemBuilder: (context, i) {
           final category = categories[i];
           return Entrance(
+            // Stable key: the entrance plays once per category,
+            // scroll rebuilds render settled (no flicker).
+            key: ValueKey('home-category-${category.id}'),
             index: i,
             child: Semantics(
               button: true,
@@ -707,6 +710,10 @@ class _ListingGrid extends StatelessWidget {
           (context, i) {
             final listing = listings[i];
             final card = Entrance(
+              // Stable key per listing: identity survives filter
+              // and sort changes, and the entrance plays once per
+              // listing instead of replaying on scroll rebuilds.
+              key: ValueKey('home-listing-${listing.id}'),
               // Staggered entrance: the cascade restarts every 8 items
               // so long scrolls keep feeling alive.
               index: i % 8,
@@ -728,6 +735,19 @@ class _ListingGrid extends StatelessWidget {
             return card;
           },
           childCount: listings.length,
+          // Match rebuilt children to listings by key, so a
+          // filter or sort change moves card state with its
+          // listing instead of rebuilding every card in place.
+          findChildIndexCallback: (key) {
+            if (firstCardKey != null && key == firstCardKey) return 0;
+            if (key is ValueKey<String> &&
+                key.value.startsWith('home-listing-')) {
+              final id = key.value.substring('home-listing-'.length);
+              final index = listings.indexWhere((l) => l.id == id);
+              return index >= 0 ? index : null;
+            }
+            return null;
+          },
         ),
       ),
     );

@@ -120,6 +120,42 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
   int _direction = 1;
   int _navCount = 0;
 
+  /// One key per step body, so the active step can be scrolled
+  /// into view after navigation. The Material Stepper only
+  /// auto-scrolls on header taps, never on Continue, which left
+  /// the Price fields below the fold behind the collapsing
+  /// Details body.
+  final List<GlobalKey> _stepKeys =
+      List.generate(6, (_) => GlobalKey());
+
+  /// Scrolls the active step body to the top of the Stepper
+  /// viewport. Runs after the frame that changes the step, and
+  /// again after the Stepper size animation settles, so layout
+  /// drift during the collapse cannot strand the fields.
+  void _scrollToActiveStep() {
+    void reveal(Duration duration) {
+      if (!mounted) return;
+      final stepContext = _stepKeys[_step].currentContext;
+      if (stepContext == null) return;
+      Scrollable.ensureVisible(
+        stepContext,
+        // 0.14 leaves room for the step header row above the
+        // body, so the title stays in view with the fields.
+        alignment: 0.14,
+        duration: duration,
+        curve: Curves.easeOutCubic,
+      );
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => reveal(const Duration(milliseconds: 280)),
+    );
+    Future.delayed(
+      const Duration(milliseconds: 340),
+      () => reveal(const Duration(milliseconds: 200)),
+    );
+  }
+
   final _titleController = TextEditingController();
   final _descriptionController = TextEditingController();
   final _priceController = TextEditingController();
@@ -631,6 +667,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
           );
         _draftRestored = true;
       });
+      _scrollToActiveStep();
     } catch (_) {}
   }
 
@@ -719,6 +756,7 @@ class _SellFlowScreenState extends ConsumerState<SellFlowScreen> {
       _selectedSavedAddressId = null;
       _error = null;
     });
+    _scrollToActiveStep();
     _prefillSavedPayout();
   }
 
@@ -1948,6 +1986,7 @@ static bool _isValidUpi(String upi) =>
                   _step = i;
                   _error = null;
                 });
+                _scrollToActiveStep();
               },
               onStepContinue: () {
                 if (_publishing) return;
@@ -1959,6 +1998,7 @@ static bool _isValidUpi(String upi) =>
                     _step += 1;
                     _error = null;
                   });
+                  _scrollToActiveStep();
                 } else {
                   _publish();
                 }
@@ -1972,6 +2012,7 @@ static bool _isValidUpi(String upi) =>
                     _step -= 1;
                     _error = null;
                   });
+                  _scrollToActiveStep();
                 }
               },
               controlsBuilder: (context, details) {
@@ -2009,6 +2050,7 @@ static bool _isValidUpi(String upi) =>
                   state:
                       _step > 0 ? StepState.complete : StepState.indexed,
                   content: _StepTransition(
+                    key: _stepKeys[0],
                     step: _step,
                     index: 0,
                     direction: _direction,
@@ -2049,6 +2091,7 @@ static bool _isValidUpi(String upi) =>
                                       _navCount++;
                                       _step = 1;
                                     });
+                                    _scrollToActiveStep();
                                     _saveDraft();
                                   },
                                 ),
@@ -2063,6 +2106,7 @@ static bool _isValidUpi(String upi) =>
                   state:
                       _step > 1 ? StepState.complete : StepState.indexed,
                   content: _StepTransition(
+                    key: _stepKeys[1],
                     step: _step,
                     index: 1,
                     direction: _direction,
@@ -2196,6 +2240,7 @@ static bool _isValidUpi(String upi) =>
                   state:
                       _step > 2 ? StepState.complete : StepState.indexed,
                   content: _StepTransition(
+                    key: _stepKeys[2],
                     step: _step,
                     index: 2,
                     direction: _direction,
@@ -2304,6 +2349,7 @@ static bool _isValidUpi(String upi) =>
                   state:
                       _step > 3 ? StepState.complete : StepState.indexed,
                   content: _StepTransition(
+                    key: _stepKeys[3],
                     step: _step,
                     index: 3,
                     direction: _direction,
@@ -2391,6 +2437,7 @@ static bool _isValidUpi(String upi) =>
                   state:
                       _step > 4 ? StepState.complete : StepState.indexed,
                   content: _StepTransition(
+                    key: _stepKeys[4],
                     step: _step,
                     index: 4,
                     direction: _direction,
@@ -2552,6 +2599,7 @@ static bool _isValidUpi(String upi) =>
                   isActive: _step >= 5,
                   state: StepState.indexed,
                   content: _StepTransition(
+                    key: _stepKeys[5],
                     step: _step,
                     index: 5,
                     direction: _direction,
@@ -2783,13 +2831,22 @@ class _ReviewSummary extends StatelessWidget {
   }
 }
 
-/// Directional slide + fade for the sell-flow step content.
+/// Directional slide for the sell-flow step content.
 ///
-/// Inactive steps render their content plainly. The moment a step becomes
-/// active its content remounts under a fresh animation key (bumped on every
-/// navigation via `nav`) and slides in from the travel direction. All step
-/// state (controllers, photos, selections) lives in the screen's State, so
-/// the remount loses nothing.
+/// Inactive steps render nothing. The Material Stepper keeps
+/// every step body in its crossfade, and a tall inactive body
+/// (the Details question cards) left the viewport sitting over
+/// a blank collapsing region with the connector line stretched
+/// through it, Price fields below the fold. Rendering shrink
+/// for inactive steps makes every collapse deterministic: a
+/// completed step is its summary header row and nothing else.
+///
+/// The moment a step becomes active its content remounts under
+/// a fresh animation key (bumped on every navigation via `nav`)
+/// and slides in from the travel direction, fully opaque from
+/// the first frame so fields are visible immediately. All step
+/// state (controllers, photos, selections) lives in the
+/// screen's State, so the remount loses nothing.
 class _StepTransition extends StatelessWidget {
   final int step;
   final int index;
@@ -2798,6 +2855,7 @@ class _StepTransition extends StatelessWidget {
   final Widget child;
 
   const _StepTransition({
+    super.key,
     required this.step,
     required this.index,
     required this.direction,
@@ -2807,12 +2865,11 @@ class _StepTransition extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (step != index) return child;
+    if (step != index) return const SizedBox.shrink();
     return child
         .animate(key: ValueKey('sell-step-$index-$nav'))
-        .fadeIn(duration: const Duration(milliseconds: 280))
         .slideX(
-          begin: direction >= 0 ? 0.12 : -0.12,
+          begin: direction >= 0 ? 0.06 : -0.06,
           end: 0,
           duration: const Duration(milliseconds: 320),
           curve: Curves.easeOutCubic,

@@ -27,6 +27,12 @@ const _priceBuckets = <_PriceBucket>[
 /// Filter chips for listing grids: price range, condition, city,
 /// and (when [categories] is given) category.
 ///
+/// Collapsed by default: the header row (Filters toggle, Clear,
+/// Save search) is always visible, and the chip rows open only
+/// when the buyer taps Filters, so listings lead the screen.
+/// A small count pill on the header shows how many filters are
+/// on while the rows are closed.
+///
 /// Controlled widget: the caller owns the [FeedFilter] and applies
 /// it with [applyFeedFilter]. Filtering is client-side over the
 /// fetched feed, which is the honest scale for a 50-listing feed;
@@ -35,7 +41,7 @@ const _priceBuckets = <_PriceBucket>[
 /// The save-search button stores the current query plus filter
 /// server-side through the `saveSearch` callable (cap 10, enforced
 /// server-side). Failures are rendered as toasts, never silent.
-class ListingFilterBar extends ConsumerWidget {
+class ListingFilterBar extends ConsumerStatefulWidget {
   final FeedFilter filter;
   final ValueChanged<FeedFilter> onChanged;
 
@@ -63,6 +69,10 @@ class ListingFilterBar extends ConsumerWidget {
   final FeedSort sort;
   final ValueChanged<FeedSort>? onSortChanged;
 
+  /// Whether the chip rows start open. Defaults to closed so the
+  /// listings lead; the buyer opens them from the Filters header.
+  final bool initiallyExpanded;
+
   const ListingFilterBar({
     super.key,
     required this.filter,
@@ -74,7 +84,40 @@ class ListingFilterBar extends ConsumerWidget {
     this.showSaveSearch = true,
     this.sort = FeedSort.recommended,
     this.onSortChanged,
+    this.initiallyExpanded = false,
   });
+
+  @override
+  ConsumerState<ListingFilterBar> createState() =>
+      _ListingFilterBarState();
+}
+
+class _ListingFilterBarState extends ConsumerState<ListingFilterBar> {
+  late bool _expanded = widget.initiallyExpanded;
+
+  FeedFilter get filter => widget.filter;
+  ValueChanged<FeedFilter> get onChanged => widget.onChanged;
+  List<String> get cities => widget.cities;
+  List<Category>? get categories => widget.categories;
+  String get saveQuery => widget.saveQuery;
+  String? get saveCategoryId => widget.saveCategoryId;
+  bool get showSaveSearch => widget.showSaveSearch;
+  FeedSort get sort => widget.sort;
+  ValueChanged<FeedSort>? get onSortChanged => widget.onSortChanged;
+
+  /// How many filter groups differ from their defaults. Drives
+  /// the count pill shown while the chip rows are closed.
+  int get _activeCount {
+    var count = 0;
+    if (filter.minPrice != null || filter.maxPrice != null) count++;
+    if (filter.condition != null) count++;
+    if (filter.city != null && filter.city!.trim().isNotEmpty) count++;
+    if (filter.categoryId != null && filter.categoryId!.isNotEmpty) {
+      count++;
+    }
+    if (sort != FeedSort.recommended) count++;
+    return count;
+  }
 
   Future<void> _saveSearch(BuildContext context, WidgetRef ref) async {
     final uid = ref.read(currentUidProvider);
@@ -125,8 +168,9 @@ class ListingFilterBar extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final activeCount = _activeCount;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
       child: Column(
@@ -134,19 +178,74 @@ class ListingFilterBar extends ConsumerWidget {
         children: [
           Row(
             children: [
-              const Icon(
-                PhosphorIconsRegular.squaresFour,
-                size: 16,
-                color: AppColors.primary,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                'Filters',
-                style: textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
+              Expanded(
+                child: Semantics(
+                  button: true,
+                  expanded: _expanded,
+                  label: _expanded ? 'Hide filters' : 'Show filters',
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () =>
+                          setState(() => _expanded = !_expanded),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              PhosphorIconsRegular.squaresFour,
+                              size: 16,
+                              color: AppColors.primary,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              'Filters',
+                              style: textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            if (activeCount > 0) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                decoration: const BoxDecoration(
+                                  color: AppColors.primary,
+                                  borderRadius: BorderRadius.all(
+                                    Radius.circular(999),
+                                  ),
+                                ),
+                                child: Text(
+                                  '$activeCount on',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(width: 2),
+                            AnimatedRotation(
+                              turns: _expanded ? 0.25 : 0,
+                              duration:
+                                  const Duration(milliseconds: 200),
+                              child: const Icon(
+                                PhosphorIconsRegular.caretRight,
+                                size: 16,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ),
-              const Spacer(),
               if (filter.isActive)
                 TextButton(
                   onPressed: () => onChanged(const FeedFilter()),
@@ -163,6 +262,14 @@ class ListingFilterBar extends ConsumerWidget {
                 ),
             ],
           ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: _expanded
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
           if (onSortChanged != null)
             _chipRow(
               context,
@@ -252,6 +359,10 @@ class ListingFilterBar extends ConsumerWidget {
                   ),
               ],
             ),
+                    ],
+                  )
+                : const SizedBox(width: double.infinity, height: 0),
+          ),
         ],
       ),
     );
