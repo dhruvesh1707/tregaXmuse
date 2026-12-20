@@ -410,6 +410,8 @@ the Shiprocket panel.
 | weightKg | number? | packed parcel weight in kg, written by the `submitParcelInfo` callable after the sale; absent until the seller answers |
 | lengthCm / breadthCm / heightCm | number? | packed box dimensions in cm, same capture |
 | parcelDeadline | timestamp? | end of the 12-hour parcel hold, stamped when the order starts waiting; the hourly `shipAwaitingParcels` sweep ships the order with category defaults after this time |
+| parcelRemindersSent | number? | count of parcel reminder notifications sent by the hourly sweep, one every 2 hours up to 5, stopping when parcel fields exist |
+| parcelLastReminderAt | timestamp? | when the latest parcel reminder was sent |
 | pickupScheduledDate | string? | Shiprocket pickup date string |
 | etd | string? | estimated delivery date string from Shiprocket |
 | paidAt | timestamp? | |

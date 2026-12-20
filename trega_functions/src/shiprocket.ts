@@ -462,6 +462,16 @@ const PARCEL_MAX_DIM_CM = 200;
 /** How long a paid standard order waits for parcel info before the sweep ships it. */
 const PARCEL_HOLD_MS = 12 * 60 * 60 * 1000;
 
+/**
+ * Parcel reminder cadence: a seller who has not added parcel details
+ * is pinged again every 2 hours, at most 5 reminders, so the 12 hour
+ * hold carries up to 6 notifications in total (the first one at
+ * payment time). Reminders stop the moment parcel fields exist.
+ */
+const PARCEL_REMINDER_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const PARCEL_MAX_REMINDERS = 5;
+const PARCEL_EXPRESS_REMINDER_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 function clampParcel(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
@@ -1154,6 +1164,103 @@ export async function submitParcelInfoHandler(
 }
 
 /**
+ * Sends the next parcel reminder when one is due. The expected
+ * reminder count grows by one every PARCEL_REMINDER_INTERVAL_MS since
+ * the hold started (standard orders) or since payment (express
+ * orders), capped at PARCEL_MAX_REMINDERS. The count is stored on the
+ * order as parcelRemindersSent so hourly runs never double-send.
+ * Returns true when a reminder went out. Never throws on a single
+ * order: a reminder failure must not block the shipping sweep.
+ */
+async function maybeSendParcelReminder(
+  doc: admin.firestore.QueryDocumentSnapshot,
+  startedAtMs: number,
+  deadlineMs: number | null,
+  now: number
+): Promise<boolean> {
+  try {
+    const data = doc.data();
+    if (parcelFrom(data) !== null) return false;
+    const sellerId = typeof data.sellerId === "string" ? data.sellerId : "";
+    if (!sellerId) return false;
+    const elapsed = now - startedAtMs;
+    if (elapsed < PARCEL_REMINDER_INTERVAL_MS) return false;
+    const expected = Math.min(
+      PARCEL_MAX_REMINDERS,
+      Math.floor(elapsed / PARCEL_REMINDER_INTERVAL_MS)
+    );
+    const sent =
+      typeof data.parcelRemindersSent === "number"
+        ? data.parcelRemindersSent
+        : 0;
+    if (expected <= sent) return false;
+    const listingTitle =
+      typeof data.listingTitle === "string" && data.listingTitle.trim()
+        ? data.listingTitle.trim()
+        : null;
+    const itemRef = listingTitle ? `"${listingTitle}"` : "your order";
+    const db = admin.firestore();
+    const batch = db.batch();
+    if (deadlineMs !== null) {
+      const hoursLeft = Math.max(
+        1,
+        Math.round((deadlineMs - now) / (60 * 60 * 1000))
+      );
+      queueNotification(batch, sellerId, {
+        type: NotificationType.parcelInfoNeeded,
+        title: "Parcel details still needed",
+        body: `Your order for ${itemRef} is waiting. Add the packed weight and box size so the courier can be booked. About ${hoursLeft} hour${hoursLeft === 1 ? "" : "s"} left before it ships with standard parcel sizes.`,
+        data: { orderId: doc.id },
+      });
+    } else {
+      queueNotification(batch, sellerId, {
+        type: NotificationType.parcelInfoNeeded,
+        title: "Parcel details still needed for quick delivery",
+        body: `Your order for ${itemRef} is waiting. Add the packed weight and box size so the team can book the quick delivery.`,
+        data: { orderId: doc.id },
+      });
+    }
+    batch.update(doc.ref, {
+      parcelRemindersSent: expected,
+      parcelLastReminderAt: admin.firestore.Timestamp.fromMillis(now),
+    });
+    await batch.commit();
+    return true;
+  } catch (e) {
+    logger.warn("shipAwaitingParcels: parcel reminder failed", {
+      orderId: doc.id,
+      error: String(e),
+    });
+    return false;
+  }
+}
+
+/**
+ * Express orders carry no parcel deadline, so their reminders run
+ * from the payment time for one day. Single-field query on
+ * shipmentStatus, filters in code, no composite index needed.
+ */
+async function sendExpressParcelReminders(now: number): Promise<void> {
+  const db = admin.firestore();
+  const snap = await db
+    .collection("orders")
+    .where("shipmentStatus", "==", "manual")
+    .limit(200)
+    .get();
+  for (const doc of snap.docs) {
+    const data = doc.data();
+    if (data.paymentStatus !== "SUCCESS") continue;
+    if (data.status === "cancelled") continue;
+    const paidAtMs =
+      (data.paidAt as admin.firestore.Timestamp | undefined)?.toMillis?.() ??
+      0;
+    if (paidAtMs === 0) continue;
+    if (now - paidAtMs > PARCEL_EXPRESS_REMINDER_WINDOW_MS) continue;
+    await maybeSendParcelReminder(doc, paidAtMs, null, now);
+  }
+}
+
+/**
  * Hourly: ship paid orders whose 12 hour parcel hold expired without
  * a seller reply. Category defaults apply when no parcel fields exist
  * (see `freightFor`). Single-field query on `shipmentStatus` plus an
@@ -1174,14 +1281,25 @@ export async function shipAwaitingParcelsHandler(): Promise<{
   let attempted = 0;
   let shipped = 0;
   for (const doc of snap.docs) {
-    if (attempted >= 100) break;
     const deadlineMs =
       (
         doc.data().parcelDeadline as
           | admin.firestore.Timestamp
           | undefined
       )?.toMillis?.() ?? 0;
-    if (deadlineMs === 0 || deadlineMs > now) continue;
+    if (deadlineMs === 0) continue;
+    if (deadlineMs > now) {
+      // Still inside the hold: ping the seller again on the reminder
+      // cadence until parcel details arrive or the deadline passes.
+      await maybeSendParcelReminder(
+        doc,
+        deadlineMs - PARCEL_HOLD_MS,
+        deadlineMs,
+        now
+      );
+      continue;
+    }
+    if (attempted >= 100) break;
     attempted++;
     // Record the fallback before booking, so the timeline explains
     // why standard parcel sizes were used even if booking then
@@ -1206,6 +1324,7 @@ export async function shipAwaitingParcelsHandler(): Promise<{
     const result = await createShipmentForOrder(doc.id);
     if (result.created) shipped++;
   }
+  await sendExpressParcelReminders(now);
   return { shipped };
 }
 
