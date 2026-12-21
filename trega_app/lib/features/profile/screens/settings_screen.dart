@@ -326,7 +326,7 @@ class SettingsScreen extends ConsumerWidget {
                             title: const Text(
                                 'Offers and promotions',),
                             subtitle: const Text(
-                                'Occasional Trega offers and sale alerts. Off unless you turn it on.',),
+                                'Trega offers, price drops and news. Turn off anytime; order updates stay on.',),
                             value: enabled,
                             activeThumbColor: AppColors.primary,
                             onChanged: (v) {
@@ -345,9 +345,10 @@ class SettingsScreen extends ConsumerWidget {
                       const Padding(
                         padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
                         child: Text(
-                          'Every update also appears in your '
-                          'notifications inbox in the app, even '
-                          'with push turned off.',
+                          'Allowing notifications turns on both '
+                          'kinds. Every update also appears in '
+                          'your notifications inbox in the app, '
+                          'even with push turned off.',
                           style: TextStyle(
                               color: AppColors.textSecondary,
                               fontSize: 12.5,),

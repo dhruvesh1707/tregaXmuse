@@ -183,8 +183,14 @@ class FirestoreService {
   ///   is absent, and is kept in sync on write so older builds
   ///   still show the right toggle state.
   /// - `pushMarketing` ("Offers and promotions"): campaign
-  ///   pushes only. Defaults to false; only an explicit opt-in
-  ///   here lets `sendCampaign` reach this user.
+  ///   pushes. One unified permission covers everything:
+  ///   granting the system notification permission turns both
+  ///   choices on together (see [applyUnifiedPushConsent]).
+  ///   Users who granted permission before this toggle existed
+  ///   have no stored choice; they count as on while they hold
+  ///   a live token, matching what the permission they granted
+  ///   covers. An explicit false here always wins and keeps
+  ///   `sendCampaign` away.
   ///
   /// Turning either off never hides the in-app notifications
   /// inbox; only the tray push is skipped.
@@ -214,12 +220,42 @@ class FirestoreService {
 
   Stream<bool> watchPushMarketingSetting(String uid) {
     return _users.doc(uid).snapshots().map((doc) {
-      final settings = doc.data()?['settings'];
+      final data = doc.data();
+      final settings = data?['settings'];
       if (settings is Map<String, dynamic>) {
-        return (settings['pushMarketing'] as bool?) ?? false;
+        final stored = settings['pushMarketing'] as bool?;
+        if (stored != null) return stored;
       }
-      return false;
+      // No explicit choice stored: on while the user holds a
+      // live token (they granted the unified permission),
+      // matching the server rule in pushConsentFor.
+      final tokens = data?['fcmTokens'];
+      return tokens is List && tokens.isNotEmpty;
     });
+  }
+
+  /// Records the unified permission grant: both notification
+  /// choices turn on together. Only choices the user has
+  /// never explicitly set are filled in, so a deliberate off
+  /// in Settings is never overridden by a later token save.
+  Future<void> applyUnifiedPushConsent(String uid) async {
+    final snap = await _users.doc(uid).get();
+    final settings = snap.data()?['settings'];
+    final updates = <String, bool>{};
+    bool? stored(String key) =>
+        settings is Map<String, dynamic> ? settings[key] as bool? : null;
+    if (stored('pushTransactional') == null) {
+      updates['pushTransactional'] = true;
+      updates['notifications'] = true;
+    }
+    if (stored('pushMarketing') == null) {
+      updates['pushMarketing'] = true;
+    }
+    if (updates.isEmpty) return;
+    await _users.doc(uid).set(
+      {'settings': updates},
+      SetOptions(merge: true),
+    );
   }
 
   /// First-run spotlight tour: records that this account has finished

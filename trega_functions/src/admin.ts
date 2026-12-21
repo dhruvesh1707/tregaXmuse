@@ -283,12 +283,14 @@ export async function updateOrderFulfillmentHandler(
  * deliberately NOT copied into user inboxes (promos are tray-only).
  *
  * Consent (App Store guideline 4.5.4): campaign pushes are
- * promotional, so only users with `settings.pushMarketing ===
- * true` (the "Offers and promotions" opt-in in Settings, default
- * off) are recipients. Users without the opt-in are counted in
- * `skippedNoConsent` on the campaign doc and never sent to, even
- * when they hold a valid FCM token and allow transactional
- * pushes.
+ * promotional, and Trega uses one unified notification
+ * permission: granting it turns on order updates and offers
+ * together, recorded as `settings.pushMarketing === true`.
+ * Recipients are users with that grant, including users who
+ * granted permission before the toggle existed (no stored
+ * choice, live FCM token). Users who explicitly turned
+ * "Offers and promotions" off are counted in
+ * `skippedNoConsent` on the campaign doc and never sent to.
  */
 export async function sendCampaignHandler(
   isAdmin: boolean,
@@ -375,10 +377,11 @@ export async function sendCampaignHandler(
   const campaignRef = db.collection("campaigns").doc();
   data.campaignId = campaignRef.id;
 
-  // Fan-out: distinct saved tokens of marketing-opted-in users
-  // only, remembered against their owner so dead tokens can be
-  // pruned from the right user doc afterwards. Users without the
-  // opt-in are skipped and counted, never sent to.
+  // Fan-out: distinct saved tokens of users whose unified
+  // permission covers offers, remembered against their owner
+  // so dead tokens can be pruned from the right user doc
+  // afterwards. Users who explicitly turned offers off are
+  // skipped and counted, never sent to.
   const usersSnap = await db.collection("users").get();
   const tokenOwner = new Map<string, string>();
   let skippedNoConsent = 0;

@@ -220,12 +220,13 @@ class AuthService {
     final isNewUser =
         await _firestore.ensureUser(firebaseUser.uid, phone: phoneNumber);
     // Register this device for push notifications (best-effort; never
-    // blocks sign-in). Sign-in never pops the system permission
-    // prompt on its own: the login screen explains notifications
-    // first (pre-prompt) and only an explicit Allow asks the
-    // system. When permission was already granted earlier, the
-    // token is saved straight away. Token refreshes are picked
-    // up for the session.
+    // blocks sign-in). Sign-in itself never pops the system
+    // permission prompt: the login screen asks the system once,
+    // right after sign-in, and a grant turns on all
+    // notifications together. When permission was already
+    // granted earlier, the token is saved straight away and
+    // any unset consent choices are filled in as on. Token
+    // refreshes are picked up for the session.
     unawaited(registerFcmTokenIfPermitted(firebaseUser.uid));
 
     final stored = await _firestore.getUser(firebaseUser.uid);
@@ -245,20 +246,6 @@ class AuthService {
   /// VAPID key), push targets Android/iOS in v1.
   static bool _fcmRefreshHooked = false;
 
-  static const _kPushPrePromptSeen = 'trega_push_preprompt_seen';
-
-  /// Whether the one-time notifications explanation (pre-prompt)
-  /// has already been shown on this device.
-  static Future<bool> pushPrePromptSeen() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(_kPushPrePromptSeen) ?? false;
-  }
-
-  static Future<void> markPushPrePromptSeen() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_kPushPrePromptSeen, true);
-  }
-
   /// Current system notification permission, without prompting.
   Future<AuthorizationStatus> pushPermissionStatus() async {
     if (kIsWeb) return AuthorizationStatus.notDetermined;
@@ -277,16 +264,19 @@ class AuthService {
           status != AuthorizationStatus.provisional) {
         return;
       }
+      await _firestore.applyUnifiedPushConsent(uid);
       await _saveFcmToken(uid);
     } catch (e) {
       debugPrint('FCM token registration skipped: $e');
     }
   }
 
-  /// Asks the system for notification permission (only ever
-  /// called after the user tapped Allow on the pre-prompt, or
-  /// turned a notification toggle on in Settings) and saves the
-  /// token when granted.
+  /// Asks the system for notification permission (called once
+  /// after sign-in, or when a notification toggle is turned on
+  /// in Settings). The system dialog is the single ask: a
+  /// grant turns on all notifications together, so both
+  /// consent choices are set on (explicit choices already made
+  /// in Settings are kept), and the token is saved.
   Future<void> requestPushPermissionAndRegister(String uid) async {
     try {
       if (kIsWeb) return;
@@ -294,6 +284,7 @@ class AuthService {
       final settings = await messaging.requestPermission();
       if (settings.authorizationStatus == AuthorizationStatus.authorized ||
           settings.authorizationStatus == AuthorizationStatus.provisional) {
+        await _firestore.applyUnifiedPushConsent(uid);
         await _saveFcmToken(uid);
       }
     } catch (e) {

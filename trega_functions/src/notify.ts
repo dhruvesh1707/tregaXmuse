@@ -69,10 +69,15 @@ export const NotificationType = {
  *   app builds wrote) is read as this choice when the new key is
  *   absent, so an old "off" keeps being honored.
  * - Marketing ("Offers and promotions" in Settings): campaign
- *   pushes from `sendCampaign`. Default OFF. Only an explicit
- *   in-app opt-in (`settings.pushMarketing === true`) receives
- *   them. There is no legacy key, so nobody is opted in by
- *   accident.
+ *   pushes from `sendCampaign`. One unified permission covers
+ *   everything: granting the system notification permission
+ *   turns both choices on together, and the app records that
+ *   as `settings.pushMarketing === true`. Users who granted
+ *   permission before the toggle existed have no stored
+ *   choice; they count as on while they hold a live FCM
+ *   token, because the permission they granted is the same
+ *   unified one. An explicit `pushMarketing === false` in
+ *   Settings always wins and is never overridden.
  *
  * Turning push off never hides anything: every transactional
  * event still lands in the in-app inbox
@@ -94,9 +99,15 @@ export function pushConsentFor(
       : typeof settings.notifications === "boolean"
         ? settings.notifications
         : true;
+  const tokens = userData?.fcmTokens;
+  const hasLiveToken = Array.isArray(tokens) && tokens.length > 0;
+  const marketing =
+    typeof settings.pushMarketing === "boolean"
+      ? settings.pushMarketing
+      : hasLiveToken;
   return {
     transactional,
-    marketing: settings.pushMarketing === true,
+    marketing,
   };
 }
 

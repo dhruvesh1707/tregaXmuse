@@ -107,11 +107,10 @@ const Map<String, LegalPage> legalPages = {
         'tracking orders. To verify sellers, prevent fraud and abuse, '
         'process payments and payouts, send notifications about your '
         'activity, answer support requests, and improve the app. '
-        'Notifications about your offers, orders and deliveries follow '
-        'the Order and offer updates setting in the app. Promotional '
-        'notifications about Trega offers are sent only if you turn on '
-        'Offers and promotions in Settings, and you can turn either '
-        'kind off there at any time; every update also remains visible '
+        'Allowing notifications covers updates about your offers, '
+        'orders and deliveries, and also Trega offers, price drops '
+        'and news. You can turn either kind off separately in '
+        'Settings at any time; every update also remains visible '
         'in your in-app notifications inbox. We do not use this data '
         'for advertising tracking across other apps or websites.',
       ),

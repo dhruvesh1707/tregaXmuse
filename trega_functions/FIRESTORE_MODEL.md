@@ -34,7 +34,7 @@ by design, negotiation happens through structured bids/offers.
 | fcmTokens | string[]? | device push tokens, client-written via `saveFcmToken`; dead tokens are pruned server-side after FCM rejects them |
 | fcmTokenUpdatedAt | timestamp? | last token save |
 | settings.pushTransactional | boolean? | "Order and offer updates" push choice (bids, offers, orders, delivery, other activity); default true; the legacy `settings.notifications` key is read as this choice when absent and kept in sync by the app |
-| settings.pushMarketing | boolean? | "Offers and promotions" push opt-in; default false; `sendCampaign` sends only to users where this is true |
+| settings.pushMarketing | boolean? | "Offers and promotions" push choice; one unified permission grant turns both choices on together (app writes true on grant); absent means never set, and `sendCampaign` treats absent-with-live-token as on; explicit false always excluded |
 | createdAt | timestamp | |
 
 Push consent is enforced server-side on every send:
@@ -972,15 +972,16 @@ listings, and ratings they received.
 | imageUrl | string? | https image shown in the Android push |
 | linkType | string | `none` \| `listing` \| `category` |
 | listingId / categoryId / categoryName | string? | deep-link target |
-| recipients / sent / failed | number | distinct-token audience among marketing-opted-in users (`settings.pushMarketing === true`) + FCM delivery counts |
-| skippedNoConsent | number? | users holding a token who were not sent to because they have not opted in to marketing pushes |
+| recipients / sent / failed | number | distinct-token audience among users whose permission covers offers (`pushMarketing === true`, or absent with a live token) + FCM delivery counts |
+| skippedNoConsent | number? | users holding a token who were not sent to because they explicitly turned offers off (`pushMarketing === false`) |
 | createdBy | string? | admin uid |
 | createdAt | timestamp | |
 
 Written only by the `sendCampaign` callable; admin-read only in rules.
 One doc per send, this is the admin panel's campaign history. Campaign
-pushes are promotional: only users who opted in under Settings
-(`pushMarketing`) receive them.
+pushes are promotional: only users whose unified notification
+permission covers offers receive them (see `pushMarketing` above);
+an explicit off in Settings always excludes.
 
 ### `reviews/{id}`
 | Field | Type | Notes |

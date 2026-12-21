@@ -20,9 +20,10 @@ const inputCls =
 
 /**
  * Zomato-style campaign composer: title + message + optional image +
- * optional deep link, sent via the sendCampaign callable to users who
- * opted in to marketing pushes in the app (Settings, "Offers and
- * promotions"). Users without the opt-in are skipped server-side.
+ * optional deep link, sent via the sendCampaign callable to users
+ * whose notification permission covers offers (one unified grant;
+ * "Offers and promotions" can be switched off in Settings). Users
+ * who turned offers off are skipped server-side.
  * History below comes from `campaigns`.
  */
 export default function Campaigns() {
@@ -80,9 +81,9 @@ export default function Campaigns() {
         categoryId: linkType === 'category' ? categoryId : undefined,
       });
       setResult(
-        `Sent to ${res.sent} of ${res.recipients} opted-in devices.` +
+        `Sent to ${res.sent} of ${res.recipients} devices with offers on.` +
           (res.skippedNoConsent > 0
-            ? ` ${res.skippedNoConsent} users skipped (no marketing opt-in).`
+            ? ` ${res.skippedNoConsent} users skipped (offers turned off).`
             : '') +
           (res.failed > 0 ? ` ${res.failed} failed (unreachable tokens were cleaned up).` : ''),
       );
@@ -153,7 +154,7 @@ export default function Campaigns() {
       <div>
         <h1 className="text-2xl font-bold text-stone-900">Push Notifications</h1>
         <p className="text-sm text-stone-500">
-          Send a promotional notification to users who opted in to offers and promotions in the app.
+          Send a promotional notification to users whose notification permission covers offers. Anyone who turned offers off in Settings is skipped.
           Add a photo and pick what the tap opens, like the big apps do.
         </p>
       </div>

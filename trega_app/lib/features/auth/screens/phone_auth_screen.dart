@@ -263,57 +263,31 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
   /// attempt here, with the outcome shown as a toast. New users
   /// attribute on the setup screen, where the code field is
   /// prefilled. Attribution never blocks sign-in.
-  /// One-time notifications explanation, shown after sign-in and
-  /// before any system permission prompt. Allow asks the system;
-  /// Not now leaves permission unrequested and the app fully
-  /// usable (every event still lands in the in-app inbox, and
-  /// Settings can enable push later). Shown once per device,
-  /// and only while the system permission is still undecided.
-  Future<void> _maybeShowPushPrePrompt() async {
+  /// Unified notification permission, asked once after sign-in
+  /// at the first meaningful moment. There is no custom
+  /// pre-prompt: the system permission dialog is the single
+  /// ask, and granting it turns on all notifications together
+  /// (order and offer updates, plus Trega offers, price drops
+  /// and news). Declining leaves permission unrequested and
+  /// the app fully usable; every event still lands in the
+  /// in-app inbox, and Settings can enable push later. Only
+  /// asked while the system permission is still undecided, so
+  /// it never re-asks after a choice.
+  Future<void> _maybeRequestPushPermission() async {
     if (!mounted) return;
-    if (await AuthService.pushPrePromptSeen()) return;
     final auth = ref.read(authServiceProvider);
     final status = await auth.pushPermissionStatus();
     if (!mounted) return;
-    if (status != AuthorizationStatus.notDetermined) {
-      await AuthService.markPushPrePromptSeen();
-      return;
-    }
-    await AuthService.markPushPrePromptSeen();
-    final allow = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Stay in the loop?'),
-        content: const Text(
-          'Get notified about offers on your listings, order '
-          'updates and deliveries. Promotions are separate and '
-          'stay off unless you turn them on in Settings. '
-          'Everything also appears in your notifications inbox '
-          'in the app, so Trega works fully without push.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Not now'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Allow notifications'),
-          ),
-        ],
-      ),
-    );
-    if (allow == true) {
-      final uid = auth.currentUser?.uid;
-      if (uid != null) {
-        await auth.requestPushPermissionAndRegister(uid);
-      }
+    if (status != AuthorizationStatus.notDetermined) return;
+    final uid = auth.currentUser?.uid;
+    if (uid != null) {
+      await auth.requestPushPermissionAndRegister(uid);
     }
   }
 
   Future<void> _routeAfterSignIn(String name, bool isNewUser) async {
     if (!mounted) return;
-    await _maybeShowPushPrePrompt();
+    await _maybeRequestPushPermission();
     if (!mounted) return;
     if (!isNewUser && name.trim().isNotEmpty) {
       final result = await attemptStashedReferral(
