@@ -105,14 +105,79 @@ jobs:
         run: dart pub global activate flutterfire_cli
 
       - name: Prepare App Store Connect API key
-        # Decode the key into runner-temp storage with owner-only
+        # Reconstruct the .p8 into runner-temp storage with owner-only
         # permissions. The key never enters the repo or the artifacts.
+        #
+        # The secret is produced on Windows (certutil -encode), whose
+        # output wraps the base64 in BEGIN/END CERTIFICATE armor lines
+        # with CRLF endings. Decoding that naively corrupts the key:
+        # the armor letters are valid base64 characters and decode
+        # into garbage bytes in front of the real PEM, which
+        # xcodebuild rejects as keyPathInvalid. So normalize first:
+        # strip whitespace and armor, decode, unwrap a second layer
+        # if double-encoded, extract the PRIVATE KEY block, convert
+        # DER if needed, normalize line endings, and validate with
+        # openssl before xcodebuild ever sees the file. Secret
+        # contents are never printed.
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
         run: |
           KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEY_PATH"
+          WORK="$RUNNER_TEMP/asc-key-work"
+          mkdir -p "$WORK"
+
+          fail() {
+            echo "Secret ASC_KEY_P8_BASE64 did not reconstruct into a valid App Store Connect .p8 key."
+            echo "Regenerate it from the original AuthKey_${ASC_KEY_ID}.p8 file (single-line base64 of the raw file bytes), update the secret, and run again."
+            exit 1
+          }
+
+          # Strip all whitespace (covers CRLF and wrapped lines) and
+          # any PEM armor lines left over from certutil output.
+          CLEAN=$(printf '%s' "$ASC_KEY_P8_BASE64" | tr -d ' \t\r\n' \
+            | sed -e 's/-----BEGIN[A-Za-z ]*-----//g' -e 's/-----END[A-Za-z ]*-----//g')
+          [ -n "$CLEAN" ] || fail
+
+          # Repair missing base64 padding from a clipped copy.
+          MOD=$(( ${#CLEAN} % 4 ))
+          if [ "$MOD" -ne 0 ]; then
+            PAD=$(( 4 - MOD ))
+            CLEAN="${CLEAN}$(printf '=%.0s' $(seq 1 "$PAD"))"
+          fi
+
+          printf '%s' "$CLEAN" | base64 --decode > "$WORK/pass1.bin" 2>/dev/null || fail
+
+          extract_pem() {
+            awk '/-----BEGIN PRIVATE KEY-----/{f=1} f{print} /-----END PRIVATE KEY-----/{if (f) exit}' "$1" > "$WORK/key.pem"
+            grep -q "BEGIN PRIVATE KEY" "$WORK/key.pem"
+          }
+          try_der() {
+            openssl pkey -inform DER -in "$1" -out "$WORK/key.pem" 2>/dev/null
+          }
+
+          if extract_pem "$WORK/pass1.bin"; then
+            :
+          elif try_der "$WORK/pass1.bin"; then
+            :
+          else
+            # Double-encoded secret: one decode returned base64 text.
+            tr -d ' \t\r\n' < "$WORK/pass1.bin" | base64 --decode > "$WORK/pass2.bin" 2>/dev/null || fail
+            extract_pem "$WORK/pass2.bin" || try_der "$WORK/pass2.bin" || fail
+          fi
+
+          # Normalize CRLF to LF and end the file with a newline.
+          tr -d '\r' < "$WORK/key.pem" > "$KEY_PATH"
+          if [ -n "$(tail -c 1 "$KEY_PATH")" ]; then
+            echo >> "$KEY_PATH"
+          fi
+
+          # Self-validate so a bad secret fails here with a clear
+          # message instead of inside xcodebuild as keyPathInvalid.
+          if ! openssl pkey -in "$KEY_PATH" -noout 2>/dev/null; then
+            fail
+          fi
+          echo "App Store Connect API key reconstructed and validated."
           chmod 600 "$KEY_PATH"
           echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
           # altool looks for the key in ~/.appstoreconnect/private_keys
