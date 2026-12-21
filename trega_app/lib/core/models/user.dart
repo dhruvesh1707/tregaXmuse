@@ -11,7 +11,7 @@ class AppUser {
   final String? avatarUrl;
   final bool isVerifiedSeller;
   /// Aadhaar KYC state: `unverified` | `pending` | `verified` | `rejected`.
-  /// Offers and selling require `verified`.
+  /// Selling requires `verified`; buying and making offers do not.
   final String kycStatus;
   final double rating;
   final int reviewsCount;
@@ -129,7 +129,7 @@ class AppUser {
 /// Canonical fields (`trega_functions/FIRESTORE_MODEL.md`): `phone`, `name`,
 /// `avatarUrl`, `role` (`buyer`|`seller`|`admin`), `verifiedSeller`,
 /// `kycStatus` (`unverified`|`pending`|`verified`|`rejected`), `kycName?`,
-/// `kycDob?`, `createdAt`.
+/// `kycAgeVerified?`, `createdAt`.
 ///
 /// Clients may only write their own doc on creation; `role`,
 /// `verifiedSeller` and `kycStatus` are managed server-side (see

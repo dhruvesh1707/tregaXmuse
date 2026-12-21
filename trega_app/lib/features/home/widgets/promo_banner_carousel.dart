@@ -71,7 +71,7 @@ const List<_PromoSlide> _slides = [
     cta: 'How it works',
     art: 'assets/promo/express.png',
     infoBody:
-        'Look for the Express badge on listings. When you and the seller are in the same select city, order before 9 PM and express delivery is available in select cities.',
+        'Look for the Express badge on listings. When you and the seller are in the same select city, or close enough for the hyperlocal radius, order before the daily cutoff shown at checkout and a courier partner delivers faster.',
   ),
   _PromoSlide(
     title: 'Turn gear into cash',

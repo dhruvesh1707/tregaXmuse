@@ -174,6 +174,40 @@ export async function matchSavedSearchesForListing(
     }
     if (notifiedUids.size === 0) return;
 
+    // Block guard (Guideline 1.2): a buyer who blocked this
+    // seller never hears about their new listings. Their saved
+    // search also keeps its lastNotifiedAt stamp unmoved, so the
+    // alert can still fire for a later listing from someone else.
+    if (sellerId) {
+      const blockChecks = await Promise.all(
+        [...notifiedUids].map(async (uid) => {
+          const snap = await db
+            .collection("users")
+            .doc(uid)
+            .collection("blocked")
+            .doc(sellerId)
+            .get();
+          return { uid, blocked: snap.exists };
+        })
+      );
+      const blockedUids = new Set(
+        blockChecks.filter((c) => c.blocked).map((c) => c.uid)
+      );
+      if (blockedUids.size > 0) {
+        for (const uid of blockedUids) notifiedUids.delete(uid);
+        const keptRefs: admin.firestore.DocumentReference[] = [];
+        for (const ref of matchedRefs) {
+          const owner = candidates.get(ref.id)?.data().uid as
+            | string
+            | undefined;
+          if (!owner || !blockedUids.has(owner)) keptRefs.push(ref);
+        }
+        matchedRefs.length = 0;
+        matchedRefs.push(...keptRefs);
+      }
+      if (notifiedUids.size === 0) return;
+    }
+
     const title = (listing.title as string | undefined) ?? "A listing";
     const priceText = view.price > 0 ? ` at ${formatINR(view.price)}` : "";
     const writes: Array<(batch: admin.firestore.WriteBatch) => void> = [];

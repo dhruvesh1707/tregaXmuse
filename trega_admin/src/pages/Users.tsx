@@ -145,6 +145,11 @@ export default function Users() {
           <div className="text-stone-500">
             {u.completedSales ?? 0} sales · {u.completedPurchases ?? 0} purchases
           </div>
+          {((u.blockedCount ?? 0) > 0 || (u.blockedByCount ?? 0) > 0) && (
+            <div className="text-stone-500">
+              Blocks {u.blockedCount ?? 0} · Blocked by {u.blockedByCount ?? 0}
+            </div>
+          )}
         </div>
       ),
     },

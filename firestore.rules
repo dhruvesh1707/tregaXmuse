@@ -26,7 +26,8 @@ service cloud.firestore {
              ['banned', 'bannedAt', 'banReason', 'ratingAvg',
               'ratingCount', 'completedSales', 'completedPurchases',
               'referralCode', 'referredBy', 'referredAt',
-              'referralRewardsEarned']);
+              'referralRewardsEarned', 'blockedCount',
+              'blockedByCount']);
       allow update: if signedIn()
         && request.auth.uid == uid
         && request.resource.data.diff(resource.data).affectedKeys()
@@ -55,6 +56,21 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['read']);
         allow create, delete: if false;
+      }
+
+      // ── users/{uid}/blocked/{blockedUid} ───────────────────────
+      // Block list (Guideline 1.2). Doc ID is the blocked user's
+      // uid; fields are blockedUid and blockedAt. The owner reads
+      // their own list (feeds hide blocked sellers client-side);
+      // admins read for support. Writes go ONLY through the
+      // blockUser / unblockUser callables, which reject open bids
+      // between the pair and maintain the blockedCount counters.
+      // Nobody can read another user's block list, so a blocked
+      // user can never learn who blocked them.
+      match /blocked/{blockedUid} {
+        allow read: if signedIn()
+          && (request.auth.uid == uid || isAdmin());
+        allow create, update, delete: if false;
       }
     }
 
@@ -245,9 +261,10 @@ service cloud.firestore {
     }
 
     // ── reports/{reportId} ─────────────────────────────────────────
-    // User-submitted listing reports (reactive moderation). Doc ID is
-    // `{listingId}_{reporterId}` so each user reports a listing at most
-    // once. Clients create only; the team reads via the admin panel.
+    // User-submitted reports (reactive moderation) for listings,
+    // ratings, and user profiles. Doc IDs guarantee one report per
+    // user per target (see the create rule below). Clients create
+    // only; the team reads via the admin panel.
     // ── campaigns/{campaignId} ────────────────────────────────────
     // Broadcast push history. Written only by the sendCampaign callable
     // (Admin SDK bypasses rules); admins read it for the panel history.
@@ -258,10 +275,64 @@ service cloud.firestore {
 
     match /reports/{reportId} {
       allow read: if isAdmin();
+      // Reports cover listings, ratings, and user profiles
+      // (Guideline 1.2). One report per user per target, enforced
+      // by the doc ID: listings keep the legacy
+      // `{listingId}_{reporterId}`, ratings use
+      // `rating_{ratingId}_{reporterId}`, users use
+      // `user_{targetUid}_{reporterId}`. The target must exist, so
+      // invented target IDs cannot flood the moderation queue, and
+      // the reason must come from the fixed set the app offers.
+      // Legacy branch: app builds before targetType shipped write
+      // listing reports without it. They stay valid (same doc ID
+      // pattern, same existence check) so reports from older
+      // builds never break; new builds always write targetType.
+      allow create: if signedIn()
+        && request.resource.data.reporterId == request.auth.uid
+        && !request.resource.data.keys().hasAny(['targetType'])
+        && request.resource.data.keys()
+            .hasOnly(['listingId', 'reporterId', 'reason', 'createdAt'])
+        && request.resource.data.keys()
+            .hasAll(['listingId', 'reporterId', 'reason', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.reason in [
+             'Spam or misleading', 'Fraud or scam',
+             'Inappropriate content', 'Wrong category']
+        && reportId == request.resource.data.listingId + '_'
+             + request.auth.uid
+        && exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId));
       allow create: if signedIn()
         && request.resource.data.reporterId == request.auth.uid
         && request.resource.data.keys()
-            .hasAll(['listingId', 'reporterId', 'reason']);
+            .hasOnly(['listingId', 'targetType', 'targetId',
+                      'reporterId', 'reason', 'createdAt'])
+        && request.resource.data.keys()
+            .hasAll(['targetType', 'targetId', 'reporterId',
+                     'reason', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.reason in [
+             'Spam or misleading', 'Fraud or scam',
+             'Inappropriate content', 'Wrong category',
+             'Abusive behavior', 'Abusive language']
+        && (
+          (request.resource.data.targetType == 'listing'
+            && request.resource.data.listingId
+                 == request.resource.data.targetId
+            && reportId == request.resource.data.targetId + '_'
+                 + request.auth.uid
+            && exists(/databases/$(database)/documents/listings/$(request.resource.data.targetId)))
+          ||
+          (request.resource.data.targetType == 'rating'
+            && reportId == 'rating_' + request.resource.data.targetId
+                 + '_' + request.auth.uid
+            && exists(/databases/$(database)/documents/ratings/$(request.resource.data.targetId)))
+          ||
+          (request.resource.data.targetType == 'user'
+            && request.resource.data.targetId != request.auth.uid
+            && reportId == 'user_' + request.resource.data.targetId
+                 + '_' + request.auth.uid
+            && exists(/databases/$(database)/documents/users/$(request.resource.data.targetId)))
+        );
       allow update, delete: if false;
     }
 

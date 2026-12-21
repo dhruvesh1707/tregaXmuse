@@ -340,7 +340,7 @@ class _ConsentCard extends StatelessWidget {
           _bullet(theme,
               'Trega will use your Aadhaar number only to verify your identity, by sending an OTP to your Aadhaar-linked mobile number.',),
           _bullet(theme,
-              'Your Aadhaar number is never stored. It is used once for this verification and discarded.',),
+              'Your Aadhaar number is sent to our KYC provider, BulkPe, only to run this OTP check. It is never stored on our servers. We keep your name, the verification result, the time you consented, a one-way fingerprint so one Aadhaar cannot verify two accounts, and a note that you are 18 or older. We do not keep your date of birth, gender, or address.',),
           _bullet(theme,
               'Verification is required to sell items on Trega, and verified sellers get a trust badge.',),
           const SizedBox(height: 8),

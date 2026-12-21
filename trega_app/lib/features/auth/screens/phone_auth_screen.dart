@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -119,16 +120,16 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
 
   Future<void> _sendOtp() async {
     final phone = _phoneController.text.trim();
-    final codeDigits =
-        _countryCodeController.text.replaceAll(RegExp(r'[^0-9]'), '');
-    final countryCode = '+$codeDigits';
-    final validLength = countryCode == '+91'
-        ? phone.length == 10
-        : phone.length >= 6 && codeDigits.length + phone.length <= 15;
-    if (codeDigits.isEmpty || codeDigits.length > 3 || !validLength) {
+    // One E.164 normalization for every country: +91 stays the
+    // default and needs 10 digits, other country codes (including
+    // Firebase test numbers used in App Review) follow the E.164
+    // shape. See AuthService.e164For.
+    final e164 = AuthService.e164For(_countryCodeController.text, phone);
+    if (e164 == null) {
       setState(() => _error = 'Enter a valid mobile number.');
       return;
     }
+    final countryCode = _countryCodeController.text.trim();
     final pendingPhone = '$countryCode $phone';
     setState(() {
       _loading = true;
@@ -160,7 +161,8 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
           _verificationId = verificationId;
         });
       },
-      onAutoVerified: (credential) => _signInWithCredential(credential, phone),
+      onAutoVerified: (credential) =>
+          _signInWithCredential(credential, e164),
       onError: (message) {
         // The attempt is dead (Firebase rejected it), don't offer a retry
         // banner for it on next launch.
@@ -192,15 +194,16 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
     try {
       final auth = ref.read(authServiceProvider);
       final digits = _phoneController.text.trim();
-      final codeDigits =
-          _countryCodeController.text.replaceAll(RegExp(r'[^0-9]'), '');
       final result = await auth.verifyOtp(
         verificationId: _verificationId!,
         smsCode: code,
-        // Keep the stored phone format for Indian numbers (10 digits,
-        // as existing accounts have); other country codes store the
-        // full international number.
-        phoneNumber: codeDigits == '91' ? digits : '+$codeDigits$digits',
+        // The stored phone is always full E.164, for +91 and
+        // every other country code alike. Older accounts stored
+        // bare 10 digits for India; the server normalizes both
+        // forms to the same identity hash.
+        phoneNumber: AuthService.e164For(
+                _countryCodeController.text, digits,) ??
+            digits,
       );
       // Success motion before navigating: tint the OTP fields green and
       // show the success check overlay for 800ms so the user sees the
@@ -260,7 +263,57 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
   /// attempt here, with the outcome shown as a toast. New users
   /// attribute on the setup screen, where the code field is
   /// prefilled. Attribution never blocks sign-in.
+  /// One-time notifications explanation, shown after sign-in and
+  /// before any system permission prompt. Allow asks the system;
+  /// Not now leaves permission unrequested and the app fully
+  /// usable (every event still lands in the in-app inbox, and
+  /// Settings can enable push later). Shown once per device,
+  /// and only while the system permission is still undecided.
+  Future<void> _maybeShowPushPrePrompt() async {
+    if (!mounted) return;
+    if (await AuthService.pushPrePromptSeen()) return;
+    final auth = ref.read(authServiceProvider);
+    final status = await auth.pushPermissionStatus();
+    if (!mounted) return;
+    if (status != AuthorizationStatus.notDetermined) {
+      await AuthService.markPushPrePromptSeen();
+      return;
+    }
+    await AuthService.markPushPrePromptSeen();
+    final allow = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Stay in the loop?'),
+        content: const Text(
+          'Get notified about offers on your listings, order '
+          'updates and deliveries. Promotions are separate and '
+          'stay off unless you turn them on in Settings. '
+          'Everything also appears in your notifications inbox '
+          'in the app, so Trega works fully without push.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Not now'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Allow notifications'),
+          ),
+        ],
+      ),
+    );
+    if (allow == true) {
+      final uid = auth.currentUser?.uid;
+      if (uid != null) {
+        await auth.requestPushPermissionAndRegister(uid);
+      }
+    }
+  }
+
   Future<void> _routeAfterSignIn(String name, bool isNewUser) async {
+    if (!mounted) return;
+    await _maybeShowPushPrePrompt();
     if (!mounted) return;
     if (!isNewUser && name.trim().isNotEmpty) {
       final result = await attemptStashedReferral(
@@ -431,7 +484,11 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                                         inputFormatters: [
                                           FilteringTextInputFormatter
                                               .digitsOnly,
-                                          LengthLimitingTextInputFormatter(12),
+                                          // E.164 allows up to 15
+                                          // digits in total; the
+                                          // national part can reach
+                                          // 14 with a 1-digit code.
+                                          LengthLimitingTextInputFormatter(14),
                                         ],
                                         decoration: const InputDecoration(
                                           labelText: 'Phone number',

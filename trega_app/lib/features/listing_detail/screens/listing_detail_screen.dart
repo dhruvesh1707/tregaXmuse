@@ -35,6 +35,7 @@ import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/offline_saved_banner.dart';
 import '../../../core/widgets/price_drop_pill.dart';
 import '../../../core/widgets/rating_stars.dart';
+import '../../../core/widgets/safety_actions.dart';
 import '../../../core/widgets/trega_button.dart';
 import '../../../core/widgets/trega_toast.dart';
 import '../widgets/gallery_viewer.dart';
@@ -240,7 +241,7 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
       if (!context.mounted) return;
       await showTregaToast(
         context,
-        'Our team will review this listing shortly.',
+        'Our team will review this listing within 24 hours.',
         title: 'Report submitted',
         kind: TregaToastKind.success,
       );
@@ -343,6 +344,36 @@ class _ListingDetailScreenState extends ConsumerState<ListingDetailScreen>
     final expressConfig = ref.watch(expressConfigProvider).valueOrNull ??
         ExpressDeliveryConfig.defaults;
     final expressEligible = expressConfig.isCityEligible(listing.city);
+
+    // Blocked seller (Guideline 1.2): feeds already hide this
+    // listing, so reaching the page means a deep link or a block
+    // made moments ago. Show the blocked state with an unblock
+    // action instead of the listing and its offer bar. The
+    // seller's own view is never blocked.
+    final viewerUid = ref.watch(currentUidProvider);
+    final blockedUids =
+        ref.watch(blockedUidsProvider).valueOrNull ?? const <String>{};
+    if (viewerUid != null &&
+        viewerUid != seller.id &&
+        blockedUids.contains(seller.id)) {
+      return TregaScaffold(
+        appBar: TregaAppBar(),
+        body: EmptyState(
+          icon: PhosphorIconsRegular.prohibit,
+          title: 'You blocked this seller',
+          subtitle:
+              'Their listings are hidden from you, and offers '
+              'between you are stopped. Unblock to see this '
+              'listing again.',
+          actionLabel: 'Unblock seller',
+          onAction: () => confirmAndUnblockUser(
+            context,
+            ref,
+            targetUid: seller.id,
+          ),
+        ),
+      );
+    }
 
     return TregaScaffold(
       // Light backdrop, not espresso: the white sheet's rounded top
@@ -1061,7 +1092,10 @@ class _SellerInfo extends ConsumerWidget {
                   ),
                 ),
                 // NOTE: no chat affordance, negotiation happens via bids/offers.
-
+                // Safety menu (Guideline 1.2): report or block this
+                // seller. Hidden on the seller's own listing and
+                // when signed out.
+                _SellerSafetyMenu(sellerId: sellerId, sellerName: name),
               ],
             ),
         );
@@ -1091,6 +1125,84 @@ class _SellerInfo extends ConsumerWidget {
       'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
     ];
     return '${months[d.month - 1]} ${d.year}';
+  }
+}
+
+/// Overflow menu on the seller card: report the seller, or block
+/// and unblock them. Blocking pops back to the feed, where the
+/// seller's listings are now hidden.
+class _SellerSafetyMenu extends ConsumerWidget {
+  final String sellerId;
+  final String sellerName;
+
+  const _SellerSafetyMenu({
+    required this.sellerId,
+    required this.sellerName,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final uid = ref.watch(currentUidProvider);
+    if (uid == null || uid == sellerId) return const SizedBox.shrink();
+    final blockedUids =
+        ref.watch(blockedUidsProvider).valueOrNull ?? const <String>{};
+    final isBlocked = blockedUids.contains(sellerId);
+    return PopupMenuButton<String>(
+      icon: const Icon(
+        PhosphorIconsRegular.dotsThree,
+        color: AppColors.textSecondary,
+      ),
+      tooltip: 'Seller options',
+      onSelected: (value) async {
+        if (value == 'report') {
+          await reportUserFlow(
+            context,
+            ref,
+            targetUid: sellerId,
+            targetName: sellerName,
+          );
+        } else if (value == 'block') {
+          final blocked = await confirmAndBlockUser(
+            context,
+            ref,
+            targetUid: sellerId,
+            targetName: sellerName,
+          );
+          if (blocked && context.mounted) {
+            Navigator.of(context).maybePop();
+          }
+        } else if (value == 'unblock') {
+          await confirmAndUnblockUser(
+            context,
+            ref,
+            targetUid: sellerId,
+            targetName: sellerName,
+          );
+        }
+      },
+      itemBuilder: (context) => [
+        const PopupMenuItem<String>(
+          value: 'report',
+          child: Row(
+            children: [
+              Icon(PhosphorIconsRegular.flag, size: 18),
+              SizedBox(width: 10),
+              Text('Report seller'),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: isBlocked ? 'unblock' : 'block',
+          child: Row(
+            children: [
+              const Icon(PhosphorIconsRegular.prohibit, size: 18),
+              const SizedBox(width: 10),
+              Text(isBlocked ? 'Unblock seller' : 'Block seller'),
+            ],
+          ),
+        ),
+      ],
+    );
   }
 }
 

@@ -13,6 +13,7 @@ export const FLAG_LABELS: Record<ReviewFlag, string> = {
   new_seller_high_value: 'New seller, high value',
   price_below_market: 'Price below market',
   missing_video: 'Missing video',
+  content_filter: 'Content filter',
   location_unverified: 'Location unverified',
 };
 
@@ -22,7 +23,16 @@ const FLAG_TONES: Record<ReviewFlag, string> = {
   new_seller_high_value: 'bg-amber-100 text-amber-800 ring-amber-200',
   price_below_market: 'bg-amber-100 text-amber-800 ring-amber-200',
   missing_video: 'bg-orange-100 text-orange-800 ring-orange-200',
+  content_filter: 'bg-red-100 text-red-800 ring-red-200',
   location_unverified: 'bg-stone-200 text-stone-700 ring-stone-300',
+};
+
+/** Plain labels for content filter categories. */
+const CONTENT_CATEGORY_LABELS: Record<string, string> = {
+  profanity: 'offensive language',
+  prohibited_item: 'prohibited item',
+  contact_info: 'contact details',
+  off_platform: 'off-platform payment',
 };
 
 export function flagLabel(flag: string): string {
@@ -74,6 +84,24 @@ function FlagDetailLine({ listing, flag }: { listing: Listing; flag: string }) {
           ? ` from ${detail.sampleSize} listings`
           : ''}
         {pct !== null ? `, this price is ${pct}% of median` : ''}
+      </span>,
+    );
+  }
+  if (flag === 'content_filter' && detail.categories?.length) {
+    const cats = detail.categories
+      .map((c) => CONTENT_CATEGORY_LABELS[c] ?? c.replace(/_/g, ' '))
+      .join(', ');
+    const fields = detail.fields
+      ? Object.keys(detail.fields).join(', ')
+      : '';
+    parts.push(
+      <span key="content">
+        matched {cats}
+        {fields ? ` in ${fields}` : ''}
+        {typeof detail.matchCount === 'number'
+          ? ` (${detail.matchCount} ${detail.matchCount === 1 ? 'match' : 'matches'})`
+          : ''}
+        . Read the listing text for the exact wording
       </span>,
     );
   }

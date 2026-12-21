@@ -47,6 +47,7 @@ import type {
   ReferralPayoutTotals,
   Report,
   ReportReason,
+  ReportTargetType,
   ReviewFlag,
   ReviewFlagDetail,
   SettlementRow,
@@ -87,6 +88,8 @@ function toUserLite(id: string, d: DocumentData): UserLite {
     ratingCount: d.ratingCount as number | undefined,
     completedSales: d.completedSales as number | undefined,
     completedPurchases: d.completedPurchases as number | undefined,
+    blockedCount: d.blockedCount as number | undefined,
+    blockedByCount: d.blockedByCount as number | undefined,
     banned: (d.banned as boolean) ?? false,
     referralCode: typeof d.referralCode === 'string' ? d.referralCode : undefined,
     referredBy: typeof d.referredBy === 'string' ? d.referredBy : undefined,
@@ -434,15 +437,81 @@ async function fetchListingTitle(id: string): Promise<string> {
   return id;
 }
 
+/** Rating summary for a report row: stars, a text snippet, and
+ *  the rating author. Falls back to the raw rating ID when the
+ *  rating doc is missing, so the row still renders. */
+async function fetchRatingSummary(
+  id: string,
+): Promise<{ label: string; raterUid: string }> {
+  if (!id) return { label: '', raterUid: '' };
+  try {
+    const snap = await getDoc(doc(db, 'ratings', id));
+    if (snap.exists()) {
+      const r = snap.data();
+      const stars = (r.stars as number) ?? 0;
+      const text = ((r.text as string) ?? '').trim();
+      const snippet = text
+        ? `: ${text.length > 80 ? `${text.slice(0, 80)}...` : text}`
+        : '';
+      return {
+        label: `${stars} star rating${snippet}`,
+        raterUid: (r.raterUid as string) ?? '',
+      };
+    }
+  } catch {
+    /* fall through to the raw id */
+  }
+  return { label: id, raterUid: '' };
+}
+
+/** Listing seller for a report row, empty when the listing is gone. */
+async function fetchListingSeller(id: string): Promise<string> {
+  if (!id) return '';
+  try {
+    const snap = await getDoc(doc(db, 'listings', id));
+    if (snap.exists()) return (snap.data().sellerId as string) ?? '';
+  } catch {
+    /* fall through */
+  }
+  return '';
+}
+
 export async function mapReport(id: string, d: DocumentData): Promise<Report> {
+  const targetType = ((d.targetType as string) ?? 'listing') as ReportTargetType;
   const listingId = (d.listingId as string) ?? '';
-  const [listingTitle, reporter] = await Promise.all([
-    fetchListingTitle(listingId),
-    fetchUserLite(d.reporterId as string),
-  ]);
+  const targetId =
+    (d.targetId as string) ?? (targetType === 'listing' ? listingId : '');
+  const reporter = await fetchUserLite(d.reporterId as string);
+
+  let targetLabel = targetId;
+  let targetUserId = '';
+  let listingTitle = '';
+  if (targetType === 'listing') {
+    listingTitle = await fetchListingTitle(targetId);
+    targetLabel = listingTitle;
+    targetUserId = await fetchListingSeller(targetId);
+  } else if (targetType === 'rating') {
+    const summary = await fetchRatingSummary(targetId);
+    targetLabel = summary.label;
+    targetUserId = summary.raterUid;
+  } else {
+    targetUserId = targetId;
+  }
+  const targetUser = targetUserId
+    ? await fetchUserLite(targetUserId)
+    : null;
+  if (targetType === 'user' && targetUser) {
+    targetLabel = targetUser.name;
+  }
+
   return {
     id,
-    listingId,
+    targetType,
+    targetId,
+    targetLabel,
+    targetUserId,
+    targetUserName: targetUser?.name ?? '',
+    listingId: targetType === 'listing' ? targetId : listingId,
     listingTitle,
     reporterId: (d.reporterId as string) ?? '',
     reporterName: reporter.name,
@@ -862,11 +931,12 @@ function mapCampaign(id: string, d: DocumentData): Campaign {
     recipients: (d.recipients as number) ?? 0,
     sent: (d.sent as number) ?? 0,
     failed: (d.failed as number) ?? 0,
+    skippedNoConsent: (d.skippedNoConsent as number) ?? 0,
     createdAt: tsToIso(d.createdAt),
   };
 }
 
-/** Past campaign broadcasts, newest first (written by sendCampaign). */
+/** Past campaign sends, newest first (written by sendCampaign). */
 export function useCampaigns(page: number, pageSize: number): Paged<Campaign> {
   return usePagedQuery<Campaign>('campaigns', [], `campaigns|${page}`, mapCampaign, {
     page,
@@ -1475,6 +1545,10 @@ async function mapSupportTicket(id: string, d: DocumentData): Promise<SupportTic
     listingTitle: listing?.title,
     unreadForUser: (d.unreadForUser as boolean) ?? false,
     unreadForAdmin: (d.unreadForAdmin as boolean) ?? false,
+    contentFlagged: (d.contentFlagged as boolean) ?? false,
+    contentFlagCategories: Array.isArray(d.contentFlagCategories)
+      ? (d.contentFlagCategories as string[])
+      : undefined,
     createdAt: tsToIso(d.createdAt),
     updatedAt: tsToIso(d.updatedAt) || undefined,
     lastMessageAt: tsToIso(d.lastMessageAt) || undefined,
@@ -1791,7 +1865,7 @@ const deleteListingFn = httpsCallable<{ listingId: string }, { deleted: boolean 
   functions,
   'deleteListing',
 );
-const sendCampaignFn = httpsCallable<CampaignInput, { recipients: number; sent: number; failed: number }>(
+const sendCampaignFn = httpsCallable<CampaignInput, { recipients: number; sent: number; failed: number; skippedNoConsent: number }>(
   functions,
   'sendCampaign',
 );
@@ -1849,7 +1923,7 @@ export async function deleteListing(listingId: string): Promise<void> {
  *  token. Returns the delivery counts recorded on the campaign doc. */
 export async function sendCampaign(
   input: CampaignInput,
-): Promise<{ recipients: number; sent: number; failed: number }> {
+): Promise<{ recipients: number; sent: number; failed: number; skippedNoConsent: number }> {
   try {
     const res = await sendCampaignFn(input);
     return res.data;

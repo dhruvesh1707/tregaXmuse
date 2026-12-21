@@ -34,28 +34,38 @@ extension KycStatusWire on KycStatus {
 
 /// Aadhaar verification record.
 ///
-/// The Aadhaar number itself is NEVER stored, only the BulkPe `refId` and
-/// the verified demographic fields returned after OTP validation. The actual
-/// BulkPe calls happen in Cloud Functions (which hold the API token); the app
-/// only invokes the `requestAadhaarOtp` / `verifyAadhaarOtp` callables via
-/// [FunctionsService].
+/// Data minimization: the Aadhaar number itself is NEVER stored,
+/// and neither are the demographic details the provider returns
+/// during the check. The server keeps only the BulkPe `refId`,
+/// the verified name, the verification result, a one-way
+/// Aadhaar fingerprint, the consent time, and an `ageVerified`
+/// note recording that the seller proved they are 18 or older.
+/// Date of birth is used by the server in the moment of
+/// verification to compute that note and is then discarded;
+/// gender and address are never kept. The actual BulkPe calls
+/// happen in Cloud Functions (which hold the API token); the app
+/// only invokes the `requestAadhaarOtp` / `verifyAadhaarOtp`
+/// callables via [FunctionsService].
 class KycVerification {
   final String uid;
   final KycStatus status;
   final String? refId;
   final String? name;
-  final String? dob;
-  final String? gender;
-  final String? address;
+
+  /// True once the server confirmed the seller is 18 or older.
+  final bool ageVerified;
+
+  /// Why the last attempt failed, when the server recorded one:
+  /// `under_18` or `age_unproven`.
+  final String? failureReason;
 
   const KycVerification({
     required this.uid,
     this.status = KycStatus.unverified,
     this.refId,
     this.name,
-    this.dob,
-    this.gender,
-    this.address,
+    this.ageVerified = false,
+    this.failureReason,
   });
 
   static KycVerification fromFirestore(Map<String, dynamic> data, String uid) {
@@ -64,9 +74,8 @@ class KycVerification {
       status: KycStatusWire.fromWire(data['status'] as String? ?? ''),
       refId: data['refId'] as String?,
       name: data['name'] as String?,
-      dob: data['dob'] as String?,
-      gender: data['gender'] as String?,
-      address: data['address'] as String?,
+      ageVerified: data['ageVerified'] as bool? ?? false,
+      failureReason: data['failureReason'] as String?,
     );
   }
 }

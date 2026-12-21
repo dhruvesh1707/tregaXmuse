@@ -98,7 +98,22 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
     if (!mounted) return;
     if (me != null) {
       if (_name.text.isEmpty) _name.text = me.name;
-      if (_phone.text.isEmpty) _phone.text = me.phone;
+      if (_phone.text.isEmpty) {
+        // The account phone is stored in full E.164 form; the
+        // delivery field needs a 10-digit Indian mobile. Prefill
+        // only when the stored number reduces to one, otherwise
+        // leave the field for manual entry (for example a
+        // non-Indian review test number).
+        final digits = me.phone.replaceAll(RegExp(r'[^0-9]'), '');
+        final ten = digits.length == 12 && digits.startsWith('91')
+            ? digits.substring(2)
+            : digits.length == 10
+                ? digits
+                : '';
+        if (RegExp(r'^[6-9]\d{9}$').hasMatch(ten)) {
+          _phone.text = ten;
+        }
+      }
     }
   }
 
@@ -759,9 +774,11 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
         ),
       ),
     ];
-    if (feeCfg.promoActive) {
+    if (feeCfg.promoActive && feeCfg.buyerPct == 0 && q.buyerFee == 0) {
       // What the buyer would have paid in protection fee at standard
-      // pricing, the launch-month saving, shown as a nudge.
+      // pricing, the launch saving, shown as a nudge. Gated on the
+      // live config actually charging no buyer fee, so the saving
+      // claim can never outlive the offer it describes.
       final stdFee = (q.price * 5 / 100).roundToDouble();
       final stdGst = (stdFee * feeCfg.gstPct / 100).roundToDouble();
       children.addAll([

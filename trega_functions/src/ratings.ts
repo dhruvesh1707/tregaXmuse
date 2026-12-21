@@ -3,6 +3,7 @@ import { HttpsError } from "firebase-functions/v2/https";
 import { assertDocId, assertOptionalText } from "./validate";
 import { NotificationType } from "./notify";
 import { readFeatureFlags, recomputeSellerRankScores } from "./safety";
+import { scanText } from "./contentFilter";
 
 /**
  * Post-delivery ratings. One rating per side per order, enforced by
@@ -64,6 +65,24 @@ export async function submitRatingHandler(
   assertDocId(orderId, "orderId");
   const stars = assertStars(input.stars);
   const text = assertOptionalText(input.text, "review text", 300);
+
+  // Content filter (Guideline 1.2): rating text is short and
+  // optional, so a match refuses the submission with a reword
+  // message instead of routing to a review queue. Prohibited item
+  // words do not refuse: a rating may honestly describe a bad
+  // item, and ratings can be reported and hidden by admins.
+  if (text) {
+    const scan = scanText(text);
+    const refusing = scan.categories.filter(
+      (c) => c === "profanity" || c === "contact_info" || c === "off_platform"
+    );
+    if (refusing.length > 0) {
+      throw new HttpsError(
+        "invalid-argument",
+        "Your review could not be posted. Please remove offensive language, contact details, or payment requests and try again."
+      );
+    }
+  }
 
   const db = admin.firestore();
   // Rollback switch: with ratingsEnabled off, new ratings are

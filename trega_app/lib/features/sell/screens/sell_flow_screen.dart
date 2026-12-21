@@ -2336,6 +2336,15 @@ static bool _isValidUpi(String upi) =>
                           hintText:
                               'Usage, age, defects, what’s included…',
                           alignLabelWithHint: true,
+                          // The server content filter holds listings
+                          // with contact details or payment bait for
+                          // review. Say so here, before publish,
+                          // instead of surprising the seller after.
+                          helperText:
+                              'Do not add phone numbers, payment IDs, '
+                              'or links. Listings with them are held '
+                              'for review.',
+                          helperMaxLines: 2,
                         ),
                       ),
                     ],

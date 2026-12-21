@@ -17,6 +17,22 @@ import {
   cashfreeBase,
 } from "./config";
 
+/** Cashfree wants a plain Indian mobile for `customer_phone`.
+ * The stored user phone is E.164 (or a legacy bare 10 digits), so
+ * reduce it to the 10-digit form; anything that does not reduce
+ * to a valid Indian mobile falls back to a placeholder rather
+ * than failing the payment session. */
+function cashfreePhone(stored: unknown): string {
+  const digits = String(stored ?? "").replace(/\D/g, "");
+  const ten =
+    digits.length === 12 && digits.startsWith("91")
+      ? digits.slice(2)
+      : digits.length === 10
+        ? digits
+        : "";
+  return /^[6-9]\d{9}$/.test(ten) ? ten : "9999999999";
+}
+
 export type PaymentStatus =
   | "PENDING"
   | "SUCCESS"
@@ -535,8 +551,9 @@ export async function createCashfreeOrderHandler(
         // Cashfree requires a phone; fall back to the user's stored phone.
         customer_phone:
           customerPhone ??
-          (await db.collection("users").doc(uid).get()).data()?.phone ??
-          "9999999999",
+          cashfreePhone(
+            (await db.collection("users").doc(uid).get()).data()?.phone
+          ),
       },
       order_meta: {
         notify_url: CASHFREE_WEBHOOK_URL,

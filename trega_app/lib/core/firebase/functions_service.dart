@@ -25,7 +25,7 @@ String functionsErrorMessage(Object e, {String fallback = 'Something went wrong.
 ///
 /// Callable names (exact, must match `trega_functions/src/index.ts`):
 /// - `requestAadhaarOtp` ({aadhaarNumber}) -> {success, refId, message}
-/// - `verifyAadhaarOtp`  ({refId, otp}) -> {success, verified, name?, dob?, ...}
+/// - `verifyAadhaarOtp`  ({refId, otp}) -> {success, verified, name?}
 /// - `createCashfreeOrder` ({bidId, customerPhone, deliveryAddress?, deliveryType?}), bid-only: the buyer can check out only after the seller accepts their offer
 ///   -> {success, paymentSessionId, cfOrderId, orderId}
 /// - `placeBid` ({listingId, amount}) -> {success, bidId}
@@ -76,6 +76,12 @@ String functionsErrorMessage(Object e, {String fallback = 'Something went wrong.
 /// - `submitPayoutUpi` ({payoutId, upiId, saveForReuse}) ->
 ///   {success}, attaches a UPI ID to one referral payout; with
 ///   consent it is also saved to the private payout doc for reuse
+/// - `blockUser` ({targetUid}) -> {blocked, rejectedBids}, hides
+///   the target's listings from the caller, stops offers between
+///   the pair both ways, and rejects open offers between them;
+///   the blocked user is never notified
+/// - `unblockUser` ({targetUid}) -> {blocked}, restores
+///   visibility; offers rejected at block time stay rejected
 class FunctionsService {
   FunctionsService(this._functions);
 
@@ -96,8 +102,11 @@ class FunctionsService {
     return data['refId'] as String;
   }
 
-  /// Step 2: verifies the OTP against BulkPe. Returns the verified
-  /// demographic fields (name, dob, gender, address) on success.
+  /// Step 2: verifies the OTP against BulkPe. On success the
+  /// server keeps only the verified name, the result, and an
+  /// 18-or-older note; date of birth, gender and address are
+  /// never stored. An under-18 Aadhaar fails with a clear
+  /// server message the KYC screen renders.
   Future<Map<String, dynamic>> verifyAadhaarOtp(
       String refId, String otp,) async {
     final result = await _functions
@@ -436,6 +445,34 @@ class FunctionsService {
       'payoutId': payoutId,
       'upiId': upiId.trim(),
       'saveForReuse': saveForReuse,
+    });
+  }
+
+  // ---------------------------------------------------------- safety
+
+  /// Blocks [targetUid] for the caller. The server hides the
+  /// target's listings from the caller (the app filters on the
+  /// blocked list), refuses offers between the pair in both
+  /// directions, and rejects open offers between them. Returns
+  /// how many open offers the block rejected. The blocked user
+  /// is never notified.
+  Future<int> blockUser({required String targetUid}) async {
+    final result =
+        await _functions.httpsCallable('blockUser').call({
+      'targetUid': targetUid,
+    });
+    final data = result.data;
+    if (data is Map && data['rejectedBids'] is num) {
+      return (data['rejectedBids'] as num).toInt();
+    }
+    return 0;
+  }
+
+  /// Removes a block. Visibility returns at once; offers the
+  /// block rejected stay rejected, a fresh offer may be sent.
+  Future<void> unblockUser({required String targetUid}) async {
+    await _functions.httpsCallable('unblockUser').call({
+      'targetUid': targetUid,
     });
   }
 

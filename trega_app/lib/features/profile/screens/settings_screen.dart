@@ -3,6 +3,7 @@ import 'package:trega/core/icons/phosphor_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/models/blocked_user.dart';
 import '../../../core/firebase/functions_service.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_shadows.dart';
@@ -11,6 +12,8 @@ import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_app_bar.dart';
 import '../../../core/widgets/trega_toast.dart';
 import '../../auth/screens/phone_auth_screen.dart';
+import 'blocked_users_screen.dart';
+import '../../home/providers/listing_providers.dart';
 import 'help_screen.dart';
 import 'saved_addresses_screen.dart';
 
@@ -232,7 +235,7 @@ class SettingsScreen extends ConsumerWidget {
     final uid = ref.watch(currentUidProvider);
     final service = ref.watch(firestoreServiceProvider);
 
-  /// Deletes the account and every record tied to it, after an explicit
+  /// Deletes the account and its personal data, after an explicit
   /// confirmation. On success the user is signed out and returned to the
   /// sign-in screen.
   Future<void> deleteAccount(BuildContext context, WidgetRef ref) async {
@@ -248,6 +251,9 @@ class SettingsScreen extends ConsumerWidget {
     );
     try {
       await ref.read(functionsServiceProvider).deleteAccount();
+      // The recently viewed list lives only on this device; clear it
+      // so the next account on this phone never sees it.
+      await RecentlyViewedStore.clear();
       await ref.read(authServiceProvider).signOut();
       if (context.mounted) {
         Navigator.of(context).pop(); // Dismiss progress.
@@ -280,22 +286,74 @@ class SettingsScreen extends ConsumerWidget {
                 _settingsGroup(
                   context,
                   title: 'Notifications',
-                  child: StreamBuilder<bool>(
-                    stream:
-                        service.watchNotificationSetting(uid),
-                    builder: (context, snap) {
-                      final enabled = snap.data ?? true;
-                      return SwitchListTile(
-                        title:
-                            const Text('Push notifications'),
-                        subtitle: const Text(
-                            'Bids, offers, orders and listing updates',),
-                        value: enabled,
-                        activeThumbColor: AppColors.primary,
-                        onChanged: (v) => service
-                            .updateNotificationSetting(uid, v),
-                      );
-                    },
+                  child: Column(
+                    children: [
+                      StreamBuilder<bool>(
+                        stream: service
+                            .watchPushTransactionalSetting(uid),
+                        builder: (context, snap) {
+                          final enabled = snap.data ?? true;
+                          return SwitchListTile(
+                            title: const Text(
+                                'Order and offer updates',),
+                            subtitle: const Text(
+                                'Bids, offers, orders and delivery updates',),
+                            value: enabled,
+                            activeThumbColor: AppColors.primary,
+                            onChanged: (v) {
+                              service.updatePushTransactionalSetting(
+                                  uid, v,);
+                              if (v) {
+                                // Turning updates on is also the
+                                // moment to ask the system for
+                                // permission if it was never
+                                // granted.
+                                ref
+                                    .read(authServiceProvider)
+                                    .requestPushPermissionAndRegister(
+                                        uid,);
+                              }
+                            },
+                          );
+                        },
+                      ),
+                      StreamBuilder<bool>(
+                        stream:
+                            service.watchPushMarketingSetting(uid),
+                        builder: (context, snap) {
+                          final enabled = snap.data ?? false;
+                          return SwitchListTile(
+                            title: const Text(
+                                'Offers and promotions',),
+                            subtitle: const Text(
+                                'Occasional Trega offers and sale alerts. Off unless you turn it on.',),
+                            value: enabled,
+                            activeThumbColor: AppColors.primary,
+                            onChanged: (v) {
+                              service.updatePushMarketingSetting(
+                                  uid, v,);
+                              if (v) {
+                                ref
+                                    .read(authServiceProvider)
+                                    .requestPushPermissionAndRegister(
+                                        uid,);
+                              }
+                            },
+                          );
+                        },
+                      ),
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+                        child: Text(
+                          'Every update also appears in your '
+                          'notifications inbox in the app, even '
+                          'with push turned off.',
+                          style: TextStyle(
+                              color: AppColors.textSecondary,
+                              fontSize: 12.5,),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 _settingsGroup(
@@ -356,6 +414,35 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 _settingsGroup(
                   context,
+                  title: 'Safety',
+                  child: StreamBuilder<List<BlockedUser>>(
+                    stream: service.watchBlockedUsers(uid),
+                    builder: (context, snap) {
+                      final count = snap.data?.length ?? 0;
+                      return ListTile(
+                        leading: const Icon(
+                            PhosphorIconsRegular.prohibit,
+                            color: AppColors.primary,),
+                        title: const Text('Blocked users'),
+                        subtitle: Text(
+                          count == 0
+                              ? 'Nobody blocked'
+                              : '$count ${count == 1 ? 'person' : 'people'} blocked',
+                        ),
+                        trailing: const Icon(
+                            PhosphorIconsRegular.caretRight,
+                            color: AppColors.textSecondary,),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const BlockedUsersScreen(),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                _settingsGroup(
+                  context,
                   child: ListTile(
                     leading: const Icon(PhosphorIconsRegular.question,
                         color: AppColors.primary,),
@@ -391,7 +478,7 @@ class SettingsScreen extends ConsumerWidget {
                     title: const Text('Delete account',
                         style: TextStyle(color: AppColors.error),),
                     subtitle: const Text(
-                        'Permanently delete your account and all data',),
+                        'Delete your account and personal data',),
                     onTap: () => deleteAccount(context, ref),
                   ),
                 ),
@@ -483,22 +570,25 @@ class _DeleteAccountDialogState extends State<_DeleteAccountDialog> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'This permanently deletes your account and every record tied '
-            'to it:',
+            'This permanently deletes your account and personal data, '
+            'including:',
           ),
           const SizedBox(height: 8),
-          const Text('• Your profile and verification'),
-          const Text('• Your listings and their photos'),
-          const Text('• Your bids, offers and orders'),
-          const Text('• Your reviews, reports and notifications'),
-          const Text('• Your support tickets and referral records'),
+          const Text('• Your profile, photo and seller verification'),
+          const Text('• Your listings, photos and videos'),
+          const Text('• Your bids, offers, ratings and saved searches'),
+          const Text('• Your support tickets, reports and notifications'),
+          const Text('• Your payout UPI IDs and referral records'),
           const SizedBox(height: 8),
           const Text(
-            'Completed order records are kept in anonymized form for '
-            'tax and dispute records, with your personal details '
-            'removed. If an order is still in progress, deletion '
-            'finishes after delivery, the 72 hour support window, '
-            'and settlement.',
+            'Completed order and dispute records stay in anonymized '
+            'form for tax and dispute records, with your account link '
+            'and personal details removed. If your account was banned, '
+            'one-way identity hashes stay so the ban cannot be escaped. '
+            'Deletion is refused while an order is in progress, a '
+            'dispute is open, or a payout, refund, or referral reward '
+            'is still to be settled. Your account stays usable until '
+            'then, and you can delete once those settle.',
             style: TextStyle(fontSize: 12),
           ),
           const SizedBox(height: 12),

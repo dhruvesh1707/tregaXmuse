@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart' hide Order;
 
 import '../models/app_notification.dart';
 import '../models/bid.dart';
+import '../models/blocked_user.dart';
 import '../models/category.dart';
 import '../models/kyc_verification.dart';
 import '../models/listing.dart';
@@ -172,21 +173,52 @@ class FirestoreService {
     return _private(uid).doc(addressId).delete();
   }
 
-  /// Push-notification preference, stored under `settings.notifications`
-  /// (defaults to true).
-  Future<void> updateNotificationSetting(String uid, bool enabled) {
+  /// Push consent, stored under `settings` on the user doc and
+  /// honored server-side by every push path:
+  ///
+  /// - `pushTransactional` ("Order and offer updates"): bids,
+  ///   offers, orders, delivery and other activity pushes.
+  ///   Defaults to true. The legacy `notifications` key written
+  ///   by older builds is read as this choice when the new key
+  ///   is absent, and is kept in sync on write so older builds
+  ///   still show the right toggle state.
+  /// - `pushMarketing` ("Offers and promotions"): campaign
+  ///   pushes only. Defaults to false; only an explicit opt-in
+  ///   here lets `sendCampaign` reach this user.
+  ///
+  /// Turning either off never hides the in-app notifications
+  /// inbox; only the tray push is skipped.
+  Future<void> updatePushTransactionalSetting(String uid, bool enabled) {
     return _users.doc(uid).set({
-      'settings': {'notifications': enabled},
+      'settings': {'pushTransactional': enabled, 'notifications': enabled},
     }, SetOptions(merge: true),);
   }
 
-  Stream<bool> watchNotificationSetting(String uid) {
+  Stream<bool> watchPushTransactionalSetting(String uid) {
     return _users.doc(uid).snapshots().map((doc) {
       final settings = doc.data()?['settings'];
       if (settings is Map<String, dynamic>) {
-        return (settings['notifications'] as bool?) ?? true;
+        return (settings['pushTransactional'] as bool?) ??
+            (settings['notifications'] as bool?) ??
+            true;
       }
       return true;
+    });
+  }
+
+  Future<void> updatePushMarketingSetting(String uid, bool enabled) {
+    return _users.doc(uid).set({
+      'settings': {'pushMarketing': enabled},
+    }, SetOptions(merge: true),);
+  }
+
+  Stream<bool> watchPushMarketingSetting(String uid) {
+    return _users.doc(uid).snapshots().map((doc) {
+      final settings = doc.data()?['settings'];
+      if (settings is Map<String, dynamic>) {
+        return (settings['pushMarketing'] as bool?) ?? false;
+      }
+      return false;
     });
   }
 
@@ -991,10 +1023,81 @@ class FirestoreService {
   }) {
     return _db.collection('reports').doc('${listingId}_$reporterId').set({
       'listingId': listingId,
+      'targetType': 'listing',
+      'targetId': listingId,
       'reporterId': reporterId,
       'reason': reason,
       'createdAt': FieldValue.serverTimestamp(),
     });
+  }
+
+  /// Reports a user profile for team review. The doc ID
+  /// `user_{targetUid}_{reporterId}` guarantees one report per
+  /// user per target without needing a query.
+  Future<void> reportUser({
+    required String targetUid,
+    required String reporterId,
+    required String reason,
+  }) {
+    return _db
+        .collection('reports')
+        .doc('user_${targetUid}_$reporterId')
+        .set({
+      'targetType': 'user',
+      'targetId': targetUid,
+      'reporterId': reporterId,
+      'reason': reason,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  /// Reports one rating for team review. The doc ID
+  /// `rating_{ratingId}_{reporterId}` guarantees one report per
+  /// user per rating. Admins hide reported ratings that break
+  /// the community standards.
+  Future<void> reportRating({
+    required String ratingId,
+    required String reporterId,
+    required String reason,
+  }) {
+    return _db
+        .collection('reports')
+        .doc('rating_${ratingId}_$reporterId')
+        .set({
+      'targetType': 'rating',
+      'targetId': ratingId,
+      'reporterId': reporterId,
+      'reason': reason,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  // ── Blocks (Guideline 1.2) ─────────────────────────────────────────────
+
+  /// The caller's block list, newest block first. Owner-only read
+  /// (see firestore.rules); writes go through the `blockUser` /
+  /// `unblockUser` callables so open offers between the pair are
+  /// rejected server-side in the same transaction.
+  Stream<List<BlockedUser>> watchBlockedUsers(String uid) {
+    return _users.doc(uid).collection('blocked').snapshots().map(
+      (snap) {
+        final items = snap.docs
+            .map((d) => BlockedUser.fromFirestore(d.data(), d.id))
+            .toList();
+        items.sort((a, b) {
+          final at = a.blockedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          final bt = b.blockedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
+          return bt.compareTo(at);
+        });
+        return items;
+      },
+    );
+  }
+
+  /// The caller's blocked uids as a set, for feed filtering.
+  Stream<Set<String>> watchBlockedUids(String uid) {
+    return watchBlockedUsers(uid)
+        .map((items) => items.map((b) => b.uid).toSet());
   }
 }
 

@@ -4,6 +4,10 @@ import { HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { minListPrice, readFeeConfig } from "./payments";
 import { NotificationType } from "./notify";
+import {
+  contentFilterSellerMessage,
+  scanListingText,
+} from "./contentFilter";
 
 /**
  * Listing safety checks, category price stats, and ban lookups.
@@ -43,6 +47,7 @@ export type ReviewFlag =
   | "new_seller_high_value"
   | "price_below_market"
   | "missing_video"
+  | "content_filter"
   | "location_unverified";
 
 const ROUTING_FLAGS: ReadonlySet<ReviewFlag> = new Set([
@@ -51,6 +56,7 @@ const ROUTING_FLAGS: ReadonlySet<ReviewFlag> = new Set([
   "new_seller_high_value",
   "price_below_market",
   "missing_video",
+  "content_filter",
 ]);
 
 /** New sellers (no completed sale yet) may hold at most this many
@@ -160,12 +166,33 @@ export function listingMediaReady(
 
 // ------------------------------------------------------------- bans ------
 
-/** Normalizes a phone number for hashing: strips spaces and dashes and
- * ensures a leading plus. Firebase Auth phone numbers are already
- * E.164; the user doc copy comes from the same source. */
+/** Normalizes a phone number to E.164 for hashing, so the same
+ * person hashes identically no matter which copy of their number
+ * a caller read:
+ *
+ * - Firebase Auth numbers are already E.164 (`+919876543210`,
+ *   `+16505550123` for a review test number): kept as-is.
+ * - Legacy user docs written by older app builds store Indian
+ *   numbers as bare 10 digits (`9876543210`): mapped to `+91...`,
+ *   the only country those builds could produce. Newer builds
+ *   store full E.164 for every country.
+ * - `91` plus 10 digits without the plus, and a trunk-`0` Indian
+ *   number, map to the same `+91...` form.
+ *
+ * Anything else keeps its digits behind a plus. The result is
+ * what `phoneHashFor` hashes for bans and referral self-checks,
+ * so Auth-sourced and doc-sourced copies now agree for Indian
+ * and non-Indian numbers alike. */
 export function normalizePhone(phone: string): string {
-  const cleaned = phone.replace(/[\s-]/g, "").trim();
-  return cleaned.startsWith("+") ? cleaned : `+${cleaned}`;
+  const trimmed = phone.trim();
+  const digits = trimmed.replace(/\D/g, "");
+  if (trimmed.startsWith("+")) return `+${digits}`;
+  if (digits.length === 10) return `+91${digits}`;
+  if (digits.length === 12 && digits.startsWith("91")) return `+${digits}`;
+  if (digits.length === 11 && digits.startsWith("0")) {
+    return `+91${digits.slice(1)}`;
+  }
+  return `+${digits}`;
 }
 
 /** One-way phone identifier stored on bannedIdentities. The prefix
@@ -682,6 +709,22 @@ async function gatherCheckData(
     details.price_below_market = { median, sampleSize, price };
   }
 
+  // Content filter: seller written text (title, description, spec
+  // values) is scanned for profanity, prohibited items, contact
+  // details, and off-platform payment bait. A match routes to
+  // pending for human review, never an auto-reject, because false
+  // positives on brand and model names are real. Details carry
+  // categories and counts only, never the matched text.
+  const contentScan = scanListingText(listing);
+  if (contentScan.flagged) {
+    flags.push("content_filter");
+    details.content_filter = {
+      categories: contentScan.categories,
+      fields: contentScan.fields,
+      matchCount: contentScan.matchCount,
+    };
+  }
+
   // Location: visibility flag only, never routes to pending alone.
   if (listing.locationVerified !== true) flags.push("location_unverified");
 
@@ -857,13 +900,26 @@ export async function runListingChecks(
     // Tell the seller when the listing did not go straight live, so
     // a pending or rejected publish never looks like a silent failure.
     if (finalStatus === "pending") {
+      // A content_filter hold names the rule that matched, so the
+      // seller can fix the text instead of guessing. Other holds
+      // keep the generic wording.
+      const contentCategories = (
+        details.content_filter as { categories?: string[] } | undefined
+      )?.categories;
+      const pendingBody = flags.includes("content_filter")
+        ? `"${title}" is under review. ${contentFilterSellerMessage(
+            (contentCategories ?? []) as Parameters<
+              typeof contentFilterSellerMessage
+            >[0]
+          )}`
+        : `"${title}" is being reviewed by the Trega team before it goes live. This usually takes a few hours.`;
       tx.set(
         db.collection("users").doc(sellerId).collection("notifications").doc(),
         {
           type: NotificationType.listingFlagged,
           data: { listingId },
           title: "Your listing is under review",
-          body: `"${title}" is being reviewed by the Trega team before it goes live. This usually takes a few hours.`,
+          body: pendingBody,
           read: false,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         }
@@ -989,5 +1045,123 @@ export async function recheckSerial(listingId: string): Promise<void> {
       read: false,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+  });
+}
+
+/**
+ * Content recheck for listings whose checks already ran: covers a
+ * title, description, or spec edit after publish. Rules let the
+ * owner edit listing text on a live listing, so without this the
+ * publish-time filter could be bypassed by editing clean text
+ * into flagged text after going live.
+ *
+ * Flagged text pulls a live listing back to pending with the
+ * content_filter flag (the same shape recheckSerial uses). Clean
+ * text removes the flag, and when no routing flag remains the
+ * listing returns to live without waiting for an admin, so a
+ * seller who fixes the text is not stuck behind a queue for a
+ * problem that no longer exists. Other routing flags (duplicate
+ * photo, price sanity) are untouched and keep the listing pending.
+ *
+ * Called from onListingUpdate only when the text fields changed,
+ * so the status and flag writes here never retrigger it.
+ */
+export async function recheckContent(listingId: string): Promise<void> {
+  const db = admin.firestore();
+  const listingRef = db.collection("listings").doc(listingId);
+  const listingSnap = await listingRef.get();
+  if (!listingSnap.exists) return;
+  const listing = listingSnap.data()!;
+  if (!listing.checksDoneAt) return;
+  if (listing.status !== "live" && listing.status !== "pending") return;
+
+  const sellerId = listing.sellerId as string;
+  const title = (listing.title as string | undefined) ?? "Your listing";
+
+  await db.runTransaction(async (tx) => {
+    // All reads before all writes.
+    const freshSnap = await tx.get(listingRef);
+    const fresh = freshSnap.data();
+    if (!freshSnap.exists || !fresh) return;
+    if (fresh.status !== "live" && fresh.status !== "pending") return;
+    // Rescan the fresh text inside the transaction: a second edit
+    // may have landed between the outer read and now.
+    const freshScan = scanListingText(fresh);
+    const flags = asStringArray(fresh.reviewFlags);
+    const details =
+      (fresh.reviewFlagDetails as Record<string, unknown> | undefined) ?? {};
+    const hadFlag = flags.includes("content_filter");
+
+    if (freshScan.flagged) {
+      const nextFlags = hadFlag ? flags : [...flags, "content_filter"];
+      const nextDetails = {
+        ...details,
+        content_filter: {
+          categories: freshScan.categories,
+          fields: freshScan.fields,
+          matchCount: freshScan.matchCount,
+        },
+      };
+      const wasLive = fresh.status === "live";
+      tx.update(listingRef, {
+        status: "pending",
+        reviewFlags: nextFlags,
+        reviewFlagDetails: nextDetails,
+      });
+      tx.set(db.collection("adminNotifications").doc(), {
+        type: "listing_review",
+        listingId,
+        title: (fresh.title as string | undefined) ?? "Listing",
+        message: `Listing "${title}" was moved to review: content_filter (text edited after publish checks). Categories: ${freshScan.categories.join(", ")}.`,
+        read: false,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      if (wasLive) {
+        tx.set(
+          db.collection("users").doc(sellerId).collection("notifications").doc(),
+          {
+            type: NotificationType.listingFlagged,
+            data: { listingId },
+            title: "Your listing is under review",
+            body: `"${title}" was moved to review after your edit. ${contentFilterSellerMessage(freshScan.categories)}`,
+            read: false,
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          }
+        );
+      }
+      return;
+    }
+
+    if (!hadFlag) return;
+    // Text is clean now: drop the flag. The listing returns to
+    // live only when no other routing flag holds it in pending.
+    const nextFlags = flags.filter((f) => f !== "content_filter");
+    const nextDetails = { ...details };
+    delete nextDetails.content_filter;
+    const stillRouting = nextFlags.some((f) =>
+      ROUTING_FLAGS.has(f as ReviewFlag)
+    );
+    const update: admin.firestore.UpdateData<admin.firestore.DocumentData> = {
+      reviewFlags: nextFlags,
+      reviewFlagDetails: nextDetails,
+    };
+    if (!stillRouting && fresh.status === "pending") {
+      update.status = "live";
+      update.liveAt = admin.firestore.FieldValue.serverTimestamp();
+    }
+    tx.update(listingRef, update);
+    if (!stillRouting && fresh.status === "pending") {
+      tx.set(
+        db.collection("users").doc(sellerId).collection("notifications").doc(),
+        {
+          type: NotificationType.listingFlagged,
+          data: { listingId },
+          title: "Your listing is live",
+          body: `"${title}" passed review and is now live on Trega.`,
+          read: false,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        }
+      );
+    }
   });
 }

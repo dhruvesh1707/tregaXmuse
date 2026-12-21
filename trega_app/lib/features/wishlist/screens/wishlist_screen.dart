@@ -13,6 +13,7 @@ import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/no_internet_state.dart';
 import '../../../core/widgets/product_card.dart';
 import '../../listing_detail/screens/listing_detail_screen.dart';
+import '../../home/providers/listing_providers.dart';
 
 /// Saved listings: Firestore `listings` where `likedBy` contains the uid.
 class WishlistScreen extends ConsumerStatefulWidget {
@@ -79,7 +80,18 @@ class _WishlistScreenState extends ConsumerState<WishlistScreen> {
             ),
           );
         }
-        return _WishlistGrid(listings: snap.data ?? const []);
+        // Blocked sellers drop out of the wishlist too, same as
+        // the feed. Unblocking brings them back; the like itself
+        // is untouched.
+        final blockedUids =
+            ref.watch(blockedUidsProvider).valueOrNull ?? const <String>{};
+        return _WishlistGrid(
+          listings: hideBlockedSellers(
+            snap.data ?? const [],
+            blockedUids,
+            uid,
+          ),
+        );
       },
     );
   }

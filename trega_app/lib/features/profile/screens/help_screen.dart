@@ -119,7 +119,7 @@ class HelpScreen extends ConsumerWidget {
         answer:
             'Every sale starts with an offer, even at the asking price. Make an offer at the '
             'listed price and the seller accepts it, then you check out at that price. This keeps '
-            'every deal recorded and protected.',
+            'every deal recorded in the app, with a dispute path if something goes wrong.',
       ),
       const _FaqTile(
         index: 2,
@@ -136,15 +136,15 @@ class HelpScreen extends ConsumerWidget {
         answer:
             'Payment happens inside the app at checkout, through our payment partner. Never pay '
             'a seller directly by UPI, bank transfer or cash outside Trega. Payments made outside '
-            'the app have no protection and no refund path.',
+            'the app have no dispute path and no refund path.',
       ),
       const _FaqTile(
         index: 4,
         question: 'When does the seller get paid?',
         answer:
-            'Your payment is released to the seller only after the delivery support window ends. '
+            'The seller payout is sent only after the delivery support window ends. '
             'That window runs for 72 hours after delivery. If you report a problem in that time, '
-            'the payout stays frozen until our team resolves the report.',
+            'the payout stays on hold until our team resolves the report.',
       ),
       const _FaqTile(
         index: 5,
@@ -152,7 +152,7 @@ class HelpScreen extends ConsumerWidget {
         answer:
             'Chat is where most marketplace scams start: fake payment screenshots, links that '
             'steal money, pressure to pay outside the app. Offers keep the whole deal inside '
-            'Trega, priced, recorded and protected.',
+            'Trega, priced and recorded, with a dispute path if something goes wrong.',
       ),
       const _SectionLabel('Shipping and delivery'),
       const _FaqTile(
@@ -232,17 +232,22 @@ class HelpScreen extends ConsumerWidget {
         index: 15,
         question: 'When do I get paid as a seller?',
         answer:
-            'Your payout is released after the buyer delivery support window ends, 72 hours after '
-            'delivery, as long as no report is open. It goes to your registered UPI. You get a '
-            'notification when it becomes payable and when it is paid.',
+            'Your payout is sent after the buyer delivery support window ends, 72 hours after '
+            'delivery, as long as no report is open. It is the sale price minus any platform fee, '
+            'tax, and your share of the delivery fee, all shown on the order. It goes to your '
+            'registered UPI. You get a notification when it becomes payable and when it is paid.',
       ),
       const _FaqTile(
         index: 16,
         question: 'Is my Aadhaar data safe?',
         answer:
-            'Aadhaar OTP verification happens directly with our verification partner. Trega never '
-            'stores your Aadhaar number. We keep only the verification result needed to mark you '
-            'as a verified seller.',
+            'Aadhaar OTP verification happens with our verification partner, BulkPe. Trega never '
+            'stores your Aadhaar number itself. Your date of birth is used in the moment only to '
+            'confirm you are 18 or older, and is not stored. We keep your name, the verification '
+            'result, the time you consented, a note that you are 18 or older, and a one-way '
+            'fingerprint of the number so it cannot verify two accounts. We do not keep your '
+            'date of birth, gender, or address. The Privacy Policy lists exactly what is kept '
+            'and what deletion removes.',
       ),
       const _SectionLabel('Safety tips'),
       const _FaqTile(
@@ -304,7 +309,7 @@ class HelpScreen extends ConsumerWidget {
                     children: [
                       Text(
                         focusSafety
-                            ? 'Buying and selling, protected'
+                            ? 'Buying and selling, with a dispute path'
                             : 'How can we help?',
                         style: textTheme.titleMedium?.copyWith(
                           color: Colors.white,
@@ -515,9 +520,9 @@ class SafetyExplainerSection extends ConsumerWidget {
       ),
       (
         PhosphorIconsRegular.wallet,
-        'Payment is released after delivery',
-        'Your payment is released to the seller only after the delivery support window ends, '
-            '72 hours after delivery. Report a problem in that time and the payout stays frozen '
+        'Seller payout after the support window',
+        'The seller payout is sent only after the delivery support window ends, '
+            '72 hours after delivery. Report a problem in that time and the payout stays on hold '
             'until our team decides.',
       ),
       (
@@ -537,7 +542,7 @@ class SafetyExplainerSection extends ConsumerWidget {
         PhosphorIconsRegular.warningCircle,
         'Never pay outside the app',
         'If anyone asks you to pay by UPI, bank transfer or cash outside Trega, do not. That '
-            'payment has no protection. Pay only at Trega checkout, and never share an OTP.',
+            'payment has no dispute or refund path. Pay only at Trega checkout, and never share an OTP.',
       ),
     ];
     return Column(

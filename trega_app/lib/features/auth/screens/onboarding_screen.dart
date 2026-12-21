@@ -24,9 +24,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   static const _slides = [
     (
       icon: PhosphorIconsRegular.sealCheck,
-      title: 'Video-verified listings',
+      title: 'See it working on video',
       body:
-          'See the actual product working. Listings pass automated checks, and flagged listings are reviewed by our team before they go live.',
+          'Sellers record the actual product working. Listings pass automated checks, and flagged listings are reviewed by our team before they go live.',
     ),
     (
       icon: PhosphorIconsRegular.lightning,
@@ -36,9 +36,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     ),
     (
       icon: PhosphorIconsRegular.handshake,
-      title: 'Bid smart, buy safe',
+      title: 'Make offers, pay in app',
       body:
-          'Make offers on gear you love. Secure in-app payments through Cashfree, with seller payouts after delivery.',
+          'Make offers on gear you love. Payments run through Cashfree in the app, and the seller payout is sent after the delivery support window.',
     ),
   ];
 

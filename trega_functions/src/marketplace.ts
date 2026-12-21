@@ -7,7 +7,7 @@ import {
   assertText,
 } from "./validate";
 import { minListPrice, readFeeConfig } from "./payments";
-import { queueNotification, NotificationType } from "./notify";
+import { pushConsentFor, queueNotification, NotificationType } from "./notify";
 import {
   assertCallerNotBanned,
   BANNED_MESSAGE,
@@ -15,10 +15,16 @@ import {
   PRICE_SANITY_FRACTION,
   PRICE_SANITY_MIN_SAMPLES,
   rankScoreForListing,
+  recheckContent,
   recheckSerial,
   recomputeCategoryStats,
   runListingChecks,
 } from "./safety";
+import {
+  BLOCKED_OFFER_MESSAGE,
+  isBlockedEitherWay,
+  isBlockedEitherWayTx,
+} from "./blocks";
 import {
   queueListingStatusDelta,
   queueMetrics,
@@ -45,10 +51,17 @@ type PushJob = {
   payoutId?: string;
 };
 
-/** Sends one push via FCM. Never throws, a push must not fail the callable. */
+/** Sends one transactional push via FCM. Never throws, a push must
+ * not fail the callable. Honors the recipient's "Order and offer
+ * updates" choice (`settings.pushTransactional`, legacy
+ * `settings.notifications`): when off, the inbox doc that
+ * triggered this send still stands, only the tray push is
+ * skipped. Campaign (marketing) pushes never come through here;
+ * `sendCampaign` gates on the separate marketing opt-in. */
 async function sendPush(job: PushJob): Promise<void> {
   try {
     const snap = await admin.firestore().collection("users").doc(job.uid).get();
+    if (!pushConsentFor(snap.data()).transactional) return;
     const tokens = (snap.data()?.fcmTokens as string[] | undefined) ?? [];
     if (!tokens.length) return;
     // FCM data values must be strings.
@@ -260,6 +273,25 @@ export async function onListingUpdateHandler(
     listingMediaReady(after)
   ) {
     await runListingChecks(listingId);
+  }
+
+  // Text edited after the publish checks: the owner may edit
+  // title, description, and specs on a live listing (rules allow
+  // it), so the content filter re-runs on any text change. Flagged
+  // text pulls the listing to pending; clean text clears a prior
+  // content_filter hold. Status and flag writes from the recheck
+  // do not change the text fields, so this never loops.
+  const textChanged =
+    before?.title !== after.title ||
+    before?.description !== after.description ||
+    JSON.stringify(before?.specs ?? null) !==
+      JSON.stringify(after.specs ?? null);
+  if (
+    textChanged &&
+    after.checksDoneAt &&
+    (after.status === "live" || after.status === "pending")
+  ) {
+    await recheckContent(listingId);
   }
 }
 
@@ -873,6 +905,16 @@ export async function placeBidHandler(
   }
   await assertCallerNotBanned(db, uid);
 
+  // Block guard (Guideline 1.2): no offers between a blocked pair,
+  // in either direction. The refusal is neutral on purpose, it
+  // never reveals who blocked whom. The app also hides a blocked
+  // seller's listings from the blocker, this guard covers deep
+  // links, stale caches, and the seller-blocks-buyer direction the
+  // buyer cannot see.
+  if (await isBlockedEitherWay(db, uid, listing.sellerId as string)) {
+    throw new HttpsError("failed-precondition", BLOCKED_OFFER_MESSAGE);
+  }
+
   // No Aadhaar gate for buyers (policy change, 2026-11-04): KYC is
   // sellers-only. Buyers are phone-OTP verified at login, and no money
   // or goods move until the winner pays at checkout. Aadhaar stays
@@ -961,6 +1003,17 @@ export async function acceptBidHandler(
     const sellerSnap = await tx.get(db.collection("users").doc(uid));
     if (sellerSnap.data()?.banned === true) {
       throw new HttpsError("permission-denied", BANNED_MESSAGE);
+    }
+
+    // Block guard (Guideline 1.2): blocking already rejected every
+    // open bid between the pair at block time, so this re-check is
+    // the belt to that sweep's braces. It runs inside the
+    // transaction, before any writes, and refuses with the same
+    // neutral message as placeBid. The bid stays open for the
+    // seller to reject or let expire; it can never be accepted
+    // while a block stands between the pair.
+    if (await isBlockedEitherWayTx(tx, db, uid, bid.buyerId as string)) {
+      throw new HttpsError("failed-precondition", BLOCKED_OFFER_MESSAGE);
     }
 
     // Firestore transactions require ALL reads before ALL writes, the
@@ -1349,9 +1402,25 @@ export async function editListingPriceHandler(
   // the listing stays live; a listing routed to review is not
   // buyable, so its followers hear about the drop when it returns.
   if (price < oldPrice && finalStatus === "live") {
-    const likedBy = (Array.isArray(data.likedBy) ? data.likedBy : [])
+    // Block guard (Guideline 1.2): likers who blocked this seller
+    // hear nothing about the listing, same as the feed hiding it.
+    const likerIds = (Array.isArray(data.likedBy) ? data.likedBy : [])
       .filter((x): x is string => typeof x === "string" && x !== uid)
       .slice(0, 200);
+    const blockChecks = await Promise.all(
+      likerIds.map(async (likerId) => {
+        const snap = await db
+          .collection("users")
+          .doc(likerId)
+          .collection("blocked")
+          .doc(uid)
+          .get();
+        return snap.exists ? null : likerId;
+      })
+    );
+    const likedBy = blockChecks.filter(
+      (x): x is string => x !== null
+    );
     const title = (data.title as string | undefined) ?? "A listing";
     for (let i = 0; i < likedBy.length; i += 400) {
       const notifyBatch = db.batch();

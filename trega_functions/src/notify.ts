@@ -54,6 +54,52 @@ export const NotificationType = {
  * push is delivered asynchronously by the `onNotificationCreate`
  * trigger firing on this doc, never awaited by the caller, so
  * accept/reject/payment return the moment the batch commits. */
+/**
+ * Push consent, read from `users/{uid}.settings` (App Store
+ * guideline 4.5.4). Two independent choices:
+ *
+ * - Transactional ("Order and offer updates" in Settings): bids,
+ *   offers, orders, delivery, payments, support replies and other
+ *   activity the user caused or is part of. Price-drop and
+ *   saved-search alerts count as activity here because the user
+ *   asked for them by wishlisting an item or saving a search.
+ *   Default ON for users who granted the OS permission, because
+ *   the Settings toggle promises exactly this coverage. The
+ *   legacy `settings.notifications` key (the single toggle older
+ *   app builds wrote) is read as this choice when the new key is
+ *   absent, so an old "off" keeps being honored.
+ * - Marketing ("Offers and promotions" in Settings): campaign
+ *   pushes from `sendCampaign`. Default OFF. Only an explicit
+ *   in-app opt-in (`settings.pushMarketing === true`) receives
+ *   them. There is no legacy key, so nobody is opted in by
+ *   accident.
+ *
+ * Turning push off never hides anything: every transactional
+ * event still lands in the in-app inbox
+ * (`users/{uid}/notifications`); only the FCM tray push is
+ * skipped.
+ */
+export interface PushConsent {
+  transactional: boolean;
+  marketing: boolean;
+}
+
+export function pushConsentFor(
+  userData: admin.firestore.DocumentData | undefined
+): PushConsent {
+  const settings = (userData?.settings ?? {}) as Record<string, unknown>;
+  const transactional =
+    typeof settings.pushTransactional === "boolean"
+      ? settings.pushTransactional
+      : typeof settings.notifications === "boolean"
+        ? settings.notifications
+        : true;
+  return {
+    transactional,
+    marketing: settings.pushMarketing === true,
+  };
+}
+
 export function queueNotification(
   batch: admin.firestore.WriteBatch,
   uid: string,

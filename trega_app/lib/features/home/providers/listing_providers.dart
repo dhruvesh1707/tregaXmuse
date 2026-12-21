@@ -56,6 +56,30 @@ final feedSortProvider = StateProvider<FeedSort>(
 /// scroll screens of grid; deeper pages load on scroll.
 const int feedPageSize = 24;
 
+/// The caller's blocked user ids (Guideline 1.2). Empty when
+/// signed out. Feeds hide listings whose seller is in this set;
+/// the server refuses offers between a blocked pair either way.
+final blockedUidsProvider = StreamProvider<Set<String>>((ref) {
+  final uid = ref.watch(currentUidProvider);
+  if (uid == null) return Stream.value(const <String>{});
+  return ref.watch(firestoreServiceProvider).watchBlockedUids(uid);
+});
+
+/// Removes listings from blocked sellers. The caller's own
+/// listings always stay (a user cannot block themselves, the
+/// guard just keeps the rule obvious).
+List<Listing> hideBlockedSellers(
+  List<Listing> listings,
+  Set<String> blockedUids,
+  String? currentUid,
+) {
+  if (blockedUids.isEmpty) return listings;
+  return listings
+      .where((l) =>
+          l.seller.id == currentUid || !blockedUids.contains(l.seller.id),)
+      .toList();
+}
+
 /// Paginated feed state: the listings loaded so far plus the
 /// load-more bookkeeping the UI renders (spinner, retry, end
 /// note). Filters and sorts apply over [listings] in memory;
@@ -113,6 +137,11 @@ class LiveListingsNotifier extends AsyncNotifier<FeedPageState> {
   static const _cacheKey = 'trega_cache_live_listings_v1';
   StreamSubscription<ListingPage>? _sub;
 
+  /// Blocked seller ids for this viewer. Updated by a listener
+  /// (not a watch) so blocking someone republishes the feed
+  /// without tearing down pagination or the live subscription.
+  Set<String> _blockedUids = const <String>{};
+
   /// Listings from the live first page, replaced on every
   /// snapshot. Deeper pages live in [_extraPages] and survive
   /// first-page refreshes, deduplicated by id.
@@ -151,6 +180,15 @@ class LiveListingsNotifier extends AsyncNotifier<FeedPageState> {
         // Corrupt cache, start empty and let the stream refill it.
       }
     }
+
+    _blockedUids =
+        ref.read(blockedUidsProvider).valueOrNull ?? const <String>{};
+    ref.listen<AsyncValue<Set<String>>>(blockedUidsProvider, (_, next) {
+      final value = next.valueOrNull;
+      if (value == null) return;
+      _blockedUids = value;
+      _publish();
+    });
 
     final service = ref.watch(firestoreServiceProvider);
     final uid = ref.watch(currentUidProvider);
@@ -200,7 +238,11 @@ class LiveListingsNotifier extends AsyncNotifier<FeedPageState> {
       if (seen.add(listing.id)) merged.add(listing);
     }
     return FeedPageState(
-      listings: merged,
+      listings: hideBlockedSellers(
+        merged,
+        _blockedUids,
+        ref.read(currentUidProvider),
+      ),
       hasMore: _hasMore,
       loadingMore: _loadingMore,
       loadMoreError: _loadMoreError,
@@ -391,6 +433,7 @@ class CategoryListingsNotifier
   bool _hasMore = true;
   bool _loadingMore = false;
   Object? _loadMoreError;
+  Set<String> _blockedUids = const <String>{};
 
   @override
   Future<FeedPageState> build(String categoryId) async {
@@ -400,6 +443,14 @@ class CategoryListingsNotifier
     _hasMore = true;
     _loadingMore = false;
     _loadMoreError = null;
+    _blockedUids =
+        ref.read(blockedUidsProvider).valueOrNull ?? const <String>{};
+    ref.listen<AsyncValue<Set<String>>>(blockedUidsProvider, (_, next) {
+      final value = next.valueOrNull;
+      if (value == null) return;
+      _blockedUids = value;
+      _publish();
+    });
     final service = ref.watch(firestoreServiceProvider);
     final uid = ref.watch(currentUidProvider);
     final stream = service.watchCategoryListingsPage(
@@ -436,7 +487,11 @@ class CategoryListingsNotifier
       if (seen.add(listing.id)) merged.add(listing);
     }
     return FeedPageState(
-      listings: merged,
+      listings: hideBlockedSellers(
+        merged,
+        _blockedUids,
+        ref.read(currentUidProvider),
+      ),
       hasMore: _hasMore,
       loadingMore: _loadingMore,
       loadMoreError: _loadMoreError,
@@ -665,6 +720,8 @@ final recentlyViewedProvider = FutureProvider<List<Listing>>((ref) async {
   if (ids.isEmpty) return const [];
   final db = ref.watch(firestoreProvider);
   final uid = ref.watch(currentUidProvider);
+  final blockedUids =
+      ref.watch(blockedUidsProvider).valueOrNull ?? const <String>{};
   final docs = await Future.wait(
     ids.map((id) async {
       try {
@@ -686,5 +743,6 @@ final recentlyViewedProvider = FutureProvider<List<Listing>>((ref) async {
     );
     if (listing.status == ListingStatus.live) listings.add(listing);
   }
-  return listings;
+  // Blocked sellers drop out of the row, same as the feed.
+  return hideBlockedSellers(listings, blockedUids, uid);
 });

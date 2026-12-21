@@ -413,7 +413,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                             index: 10,
                           icon: PhosphorIconsRegular.shieldCheck,
                           title: 'How Trega keeps you safe',
-                          subtitle: 'KYC, protected payment, disputes',
+                          subtitle: 'KYC, in-app payment, disputes',
                           onTap: () => Navigator.of(context).push(
                             MaterialPageRoute<void>(
                               builder: (_) =>

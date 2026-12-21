@@ -20,7 +20,10 @@ interface BulkPeResponse {
   data?: {
     ref_id?: string;
     status?: string;
-    // fields returned by verifyAadharOtp on VALID
+    // Fields returned by verifyAadharOtp on VALID. Of these,
+    // only `name` is ever persisted. `dob` and `year_of_birth`
+    // are read in memory to compute the 18-plus verdict and then
+    // discarded; `gender`, `care_of` and `address` are ignored.
     name?: string;
     dob?: string;
     gender?: string;
@@ -76,6 +79,62 @@ export function assertValidAadhaar(aadhaar: unknown): asserts aadhaar is string 
   if (typeof aadhaar !== "string" || !/^[2-9]\d{11}$/.test(aadhaar.trim())) {
     throw new HttpsError("invalid-argument", "Enter a valid 12-digit Aadhaar number.");
   }
+}
+
+/** Parses a provider date of birth into a UTC date, or null when
+ * the value is not a full date. Accepts the shapes UIDAI-backed
+ * providers return: `YYYY-MM-DD`, `DD-MM-YYYY`, `DD/MM/YYYY` and
+ * `YYYY/MM/DD`. The parsed value is used in memory only, to
+ * compute the 18-plus verdict; it is never persisted. */
+export function parseDob(raw: string | undefined): Date | null {
+  if (!raw) return null;
+  const m = raw.trim().match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/) ??
+    raw.trim().match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);
+  if (!m) return null;
+  const first = Number(m[1]);
+  const second = Number(m[2]);
+  const third = Number(m[3]);
+  const year = first > 31 ? first : third;
+  const month = second;
+  const day = first > 31 ? third : first;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  // Reject overflow dates like 31-02-1990 rolling into March.
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return date;
+}
+
+/** True when the person is 18 or older today (UTC). Returns null
+ * when age cannot be proven from the provider response: no
+ * parseable full date of birth, and a bare year of birth whose
+ * 18th birthday may not have happened yet this year. Callers
+ * fail closed on null, selling stays gated until age is proven. */
+export function isAdult(
+  dobRaw: string | undefined,
+  yearOfBirthRaw: string | undefined,
+  now: Date = new Date()
+): boolean | null {
+  const dob = parseDob(dobRaw);
+  if (dob) {
+    const eighteenth = new Date(
+      Date.UTC(dob.getUTCFullYear() + 18, dob.getUTCMonth(), dob.getUTCDate())
+    );
+    return now.getTime() >= eighteenth.getTime();
+  }
+  const yob = Number((yearOfBirthRaw ?? "").trim());
+  if (Number.isInteger(yob) && yob > 1900 && yob <= now.getUTCFullYear()) {
+    const yearDiff = now.getUTCFullYear() - yob;
+    if (yearDiff > 18) return true;
+    if (yearDiff < 18) return false;
+    return null; // Turns 18 sometime this year; exact day unknown.
+  }
+  return null;
 }
 
 const OTP_THROTTLE_MS = 60_000;
@@ -246,7 +305,52 @@ export async function verifyAadhaarOtpHandler(
     logger.warn("verifyAadhaarOtp: no aadhaarFingerprint on pending KYC doc", { uid });
   }
 
-  // Store only what the app/admin need. Never persist photo_link / xml blobs.
+  // ── 18-plus gate, computed before anything is stored ─────────
+  // The provider returns a date of birth; it is used here, in
+  // memory only, to prove the seller is 18 or older, and is then
+  // discarded. Only the boolean verdict is persisted
+  // (`ageVerified`). An under-18 result (or an age the response
+  // cannot prove) fails verification: the refusal outcome is
+  // recorded, the Aadhaar fingerprint is NOT claimed, and no
+  // demographic field is written.
+  const adult = isAdult(data?.dob, data?.year_of_birth);
+  if (adult !== true) {
+    await db
+      .collection("kycVerifications")
+      .doc(uid)
+      .set(
+        {
+          status: "failed",
+          failureReason: adult === false ? "under_18" : "age_unproven",
+          failedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    await db
+      .collection("users")
+      .doc(uid)
+      .set({ kycStatus: "rejected" satisfies KycStatus }, { merge: true });
+    throw new HttpsError(
+      "failed-precondition",
+      adult === false
+        ? "Selling on Trega requires you to be 18 or older. " +
+            "This Aadhaar shows an age under 18, so seller " +
+            "verification cannot be completed. You can still " +
+            "browse and buy on Trega."
+        : "We could not confirm from this verification that you " +
+            "are 18 or older, which selling on Trega requires. " +
+            "Please try again, or contact support if this keeps " +
+            "happening."
+    );
+  }
+
+  // Store only what verification needs: the name (display and
+  // legal record), the status, the consent time recorded at OTP
+  // request, the Aadhaar fingerprint (already on the doc), and
+  // the age verdict. Date of birth, gender, care-of and address
+  // are never persisted; the deletes below also strip them from
+  // docs written before minimization, whenever a user verifies
+  // again. Never persist photo_link / xml blobs.
   await db.runTransaction(async (tx) => {
     if (fingerprint) {
       const idxRef = db.collection("aadhaarIndex").doc(fingerprint);
@@ -272,13 +376,15 @@ export async function verifyAadhaarOtpHandler(
       kycRef,
       {
         status: "verified",
+        failureReason: admin.firestore.FieldValue.delete(),
         refId: refIdText,
         name: data?.name ?? null,
-        dob: data?.dob ?? null,
-        gender: data?.gender ?? null,
-        careOf: data?.care_of ?? null,
-        address: data?.address ?? null,
-        yearOfBirth: data?.year_of_birth ?? null,
+        ageVerified: true,
+        dob: admin.firestore.FieldValue.delete(),
+        gender: admin.firestore.FieldValue.delete(),
+        careOf: admin.firestore.FieldValue.delete(),
+        address: admin.firestore.FieldValue.delete(),
+        yearOfBirth: admin.firestore.FieldValue.delete(),
         verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
       },
       { merge: true }
@@ -288,7 +394,8 @@ export async function verifyAadhaarOtpHandler(
       {
         kycStatus: "verified" satisfies KycStatus,
         kycName: data?.name ?? null,
-        kycDob: data?.dob ?? null,
+        kycAgeVerified: true,
+        kycDob: admin.firestore.FieldValue.delete(),
       },
       { merge: true }
     );

@@ -46,7 +46,7 @@ export interface RateLimitRule {
   blockMaxSec: number;
 }
 
-const DEFAULT_RULES: Record<string, RateLimitRule> = {
+export const DEFAULT_RULES: Record<string, RateLimitRule> = {
   kycOtp: { limit: 5, windowSec: 3600, blockBaseSec: 300, blockMaxSec: 7200 },
   kycVerify: { limit: 10, windowSec: 600, blockBaseSec: 300, blockMaxSec: 7200 },
   bootstrap: { limit: 5, windowSec: 3600, blockBaseSec: 600, blockMaxSec: 7200 },
@@ -66,6 +66,8 @@ const DEFAULT_RULES: Record<string, RateLimitRule> = {
   savedSearches: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   listingEdit: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   // Commit 2 (2026-12-19): support tickets and referral actions.
+  // App Store +17 (Guideline 1.2): block and unblock actions.
+  blocks: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   support: { limit: 10, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   supportRead: { limit: 120, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },
   referrals: { limit: 30, windowSec: 3600, blockBaseSec: 60, blockMaxSec: 1800 },

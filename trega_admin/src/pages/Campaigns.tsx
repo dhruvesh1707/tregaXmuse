@@ -19,9 +19,11 @@ const inputCls =
   'w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-trega-500 focus:ring-2 focus:ring-trega-100';
 
 /**
- * Zomato-style broadcast composer: title + message + optional image +
- * optional deep link, sent to every user with a saved device token via
- * the sendCampaign callable. History below comes from `campaigns`.
+ * Zomato-style campaign composer: title + message + optional image +
+ * optional deep link, sent via the sendCampaign callable to users who
+ * opted in to marketing pushes in the app (Settings, "Offers and
+ * promotions"). Users without the opt-in are skipped server-side.
+ * History below comes from `campaigns`.
  */
 export default function Campaigns() {
   const [title, setTitle] = useState('');
@@ -78,7 +80,10 @@ export default function Campaigns() {
         categoryId: linkType === 'category' ? categoryId : undefined,
       });
       setResult(
-        `Sent to ${res.sent} of ${res.recipients} devices.` +
+        `Sent to ${res.sent} of ${res.recipients} opted-in devices.` +
+          (res.skippedNoConsent > 0
+            ? ` ${res.skippedNoConsent} users skipped (no marketing opt-in).`
+            : '') +
           (res.failed > 0 ? ` ${res.failed} failed (unreachable tokens were cleaned up).` : ''),
       );
       setTitle('');
@@ -148,7 +153,7 @@ export default function Campaigns() {
       <div>
         <h1 className="text-2xl font-bold text-stone-900">Push Notifications</h1>
         <p className="text-sm text-stone-500">
-          Send a custom notification to every user who has the app and is signed in.
+          Send a promotional notification to users who opted in to offers and promotions in the app.
           Add a photo and pick what the tap opens, like the big apps do.
         </p>
       </div>
@@ -335,7 +340,7 @@ export default function Campaigns() {
             </div>
             <p className="text-center text-xs text-stone-500">Tap opens: {targetLabel}</p>
             <p className="text-sm text-stone-600">
-              This goes to every signed-in user's phone right away. It can't be unsent.
+              This goes right away to users who opted in to marketing pushes. Everyone else is skipped. It can't be unsent.
             </p>
             <div className="flex gap-3">
               <button
@@ -352,7 +357,7 @@ export default function Campaigns() {
                 disabled={sending}
                 className="flex-1 rounded-lg bg-trega-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-trega-700 disabled:opacity-60"
               >
-                {sending ? 'Sending…' : 'Send to all users'}
+                {sending ? 'Sending…' : 'Send to opted-in users'}
               </button>
             </div>
           </div>

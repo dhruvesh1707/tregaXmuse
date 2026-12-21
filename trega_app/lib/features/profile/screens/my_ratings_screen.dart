@@ -12,6 +12,7 @@ import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/no_internet_state.dart';
 import '../../../core/widgets/rating_stars.dart';
+import '../../../core/widgets/safety_actions.dart';
 import '../../../core/widgets/trega_app_bar.dart';
 import '../../../core/widgets/trega_network_image.dart';
 import '../../../core/widgets/trega_scaffold.dart';
@@ -205,6 +206,10 @@ class _RatingTile extends ConsumerWidget {
                   timeAgo(rating.createdAt!),
                   style: textTheme.bodySmall,
                 ),
+              // Safety menu (Guideline 1.2): report this rating,
+              // or block the user who left it. Hidden on ratings
+              // the viewer wrote themselves.
+              _RatingSafetyMenu(rating: rating),
             ],
           ),
           if (rating.text.trim().isNotEmpty) ...[
@@ -217,6 +222,64 @@ class _RatingTile extends ConsumerWidget {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// Overflow menu on a rating row: report the rating, or block
+/// the user who left it.
+class _RatingSafetyMenu extends ConsumerWidget {
+  final UserRating rating;
+
+  const _RatingSafetyMenu({required this.rating});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final uid = ref.watch(currentUidProvider);
+    if (uid == null || uid == rating.raterUid) {
+      return const SizedBox.shrink();
+    }
+    return PopupMenuButton<String>(
+      icon: const Icon(
+        PhosphorIconsRegular.dotsThree,
+        color: AppColors.textSecondary,
+        size: 20,
+      ),
+      tooltip: 'Rating options',
+      padding: EdgeInsets.zero,
+      onSelected: (value) async {
+        if (value == 'report') {
+          await reportRatingFlow(context, ref, ratingId: rating.id);
+        } else if (value == 'block') {
+          await confirmAndBlockUser(
+            context,
+            ref,
+            targetUid: rating.raterUid,
+          );
+        }
+      },
+      itemBuilder: (context) => const [
+        PopupMenuItem<String>(
+          value: 'report',
+          child: Row(
+            children: [
+              Icon(PhosphorIconsRegular.flag, size: 18),
+              SizedBox(width: 10),
+              Text('Report rating'),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'block',
+          child: Row(
+            children: [
+              Icon(PhosphorIconsRegular.prohibit, size: 18),
+              SizedBox(width: 10),
+              Text('Block user'),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
@@ -350,10 +413,26 @@ class _RatingsSummary extends ConsumerStatefulWidget {
   ConsumerState<_RatingsSummary> createState() => _RatingsSummaryState();
 }
 
-class _RatingsSummaryState extends ConsumerState<_RatingsSummary> {
+class _RatingsSummaryState extends ConsumerState<_RatingsSummary>
+    with AutomaticKeepAliveClientMixin {
   // One stream per uid, created outside build so rebuilds do not
   // resubscribe and re-render the summary from a waiting snapshot.
   late Stream<AppUser?> _userStream;
+
+  // Kept alive in the See all list so scrolling down through the
+  // ratings and back never remounts the summary into a waiting
+  // snapshot. Without this, the remount rendered hollow stars
+  // and the two-line fallback text for a frame, then shrank a
+  // line when the real user doc landed.
+  @override
+  bool get wantKeepAlive => true;
+
+  // Last settled user doc. A waiting snapshot that arrives after
+  // real data (resubscribe, metadata tick) keeps rendering this
+  // instead of flashing the zero state, matching
+  // ReceivedRatingsList above.
+  AppUser? _lastUser;
+  bool _settledOnce = false;
 
   @override
   void initState() {
@@ -365,47 +444,106 @@ class _RatingsSummaryState extends ConsumerState<_RatingsSummary> {
   void didUpdateWidget(_RatingsSummary oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.uid != widget.uid) {
+      _lastUser = null;
+      _settledOnce = false;
       _userStream =
           ref.read(firestoreServiceProvider).watchUser(widget.uid);
     }
   }
 
+  void _retry() {
+    setState(() {
+      _settledOnce = false;
+      _userStream = ref.read(firestoreServiceProvider).watchUser(widget.uid);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<AppUser?>(
-      stream: _userStream,
-      builder: (context, snap) {
-        final user = snap.data;
-        final textTheme = Theme.of(context).textTheme;
-        return Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            // NOTE: not const, Border.all has no const constructor.
-            borderRadius: BorderRadius.circular(24),
-            color: AppColors.surface,
-            border: Border.all(color: AppColors.divider),
-            boxShadow: AppShadows.soft,
+    super.build(context);
+    // AnimatedSize smooths the one legitimate height change
+    // (first load: skeleton to content), same as the ratings
+    // list, so the section below glides instead of jumping.
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: StreamBuilder<AppUser?>(
+        stream: _userStream,
+        builder: (context, snap) {
+          if (snap.connectionState != ConnectionState.waiting) {
+            _settledOnce = true;
+            if (snap.hasData) _lastUser = snap.data;
+          }
+          final user = snap.hasData ? snap.data : _lastUser;
+          final textTheme = Theme.of(context).textTheme;
+          return Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              // NOTE: not const, Border.all has no const constructor.
+              borderRadius: BorderRadius.circular(24),
+              color: AppColors.surface,
+              border: Border.all(color: AppColors.divider),
+              boxShadow: AppShadows.soft,
+            ),
+            child: _summaryContent(context, snap, user, textTheme),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _summaryContent(
+    BuildContext context,
+    AsyncSnapshot<AppUser?> snap,
+    AppUser? user,
+    TextTheme textTheme,
+  ) {
+    // Skeleton only before the first data lands, sized to the
+    // settled card (stars row, gap, one text line) so the card
+    // does not grow or shrink under the scroll.
+    if (!_settledOnce) {
+      return const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ShimmerBox(width: 180, height: 22),
+          SizedBox(height: 8),
+          ShimmerBox(width: 220, height: 16),
+        ],
+      );
+    }
+    if (snap.hasError && user == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Couldn\'t load your rating summary.',
+            style: textTheme.bodyMedium,
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              RatingStars(
-                ratingAvg: user?.ratingAvg ?? 0,
-                ratingCount: user?.ratingCount ?? 0,
-                size: 22,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                (user?.completedSales ?? 0) > 0
-                    ? '${user!.completedSales} completed '
-                        '${user.completedSales == 1 ? 'sale' : 'sales'} on Trega'
-                    : 'Completed sales will show here after your first order settles.',
-                style: textTheme.bodyMedium,
-              ),
-            ],
+          TextButton(
+            onPressed: _retry,
+            child: const Text('Retry'),
           ),
-        );
-      },
+        ],
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        RatingStars(
+          ratingAvg: user?.ratingAvg ?? 0,
+          ratingCount: user?.ratingCount ?? 0,
+          size: 22,
+        ),
+        const SizedBox(height: 8),
+        Text(
+          (user?.completedSales ?? 0) > 0
+              ? '${user!.completedSales} completed '
+                  '${user.completedSales == 1 ? 'sale' : 'sales'} on Trega'
+              : 'Completed sales will show here after your first order settles.',
+          style: textTheme.bodyMedium,
+        ),
+      ],
     );
   }
 }

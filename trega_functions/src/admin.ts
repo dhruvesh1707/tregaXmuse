@@ -1,7 +1,7 @@
 import * as admin from "firebase-admin";
 import { HttpsError } from "firebase-functions/v2/https";
 import { assertDocId, assertText } from "./validate";
-import { queueNotification, NotificationType } from "./notify";
+import { pushConsentFor, queueNotification, NotificationType } from "./notify";
 import { phoneHashFor } from "./safety";
 import { appendStatusHistory } from "./orderHistory";
 
@@ -275,12 +275,20 @@ export async function updateOrderFulfillmentHandler(
 }
 
 /**
- * Admin-only: broadcast a custom campaign push (Zomato-style) to every
- * user with at least one saved FCM token. Text + optional image +
+ * Admin-only: send a custom campaign push (Zomato-style) to users
+ * who opted in to marketing pushes. Text + optional image +
  * optional deep link (a live listing, or a category), the app routes
  * the tap through its notification_router (`campaign` type). One
  * `campaigns` doc is written per send as the admin history; the push is
  * deliberately NOT copied into user inboxes (promos are tray-only).
+ *
+ * Consent (App Store guideline 4.5.4): campaign pushes are
+ * promotional, so only users with `settings.pushMarketing ===
+ * true` (the "Offers and promotions" opt-in in Settings, default
+ * off) are recipients. Users without the opt-in are counted in
+ * `skippedNoConsent` on the campaign doc and never sent to, even
+ * when they hold a valid FCM token and allow transactional
+ * pushes.
  */
 export async function sendCampaignHandler(
   isAdmin: boolean,
@@ -293,7 +301,12 @@ export async function sendCampaignHandler(
     listingId?: string;
     categoryId?: string;
   }
-): Promise<{ recipients: number; sent: number; failed: number }> {
+): Promise<{
+  recipients: number;
+  sent: number;
+  failed: number;
+  skippedNoConsent: number;
+}> {
   if (!isAdmin) {
     throw new HttpsError("permission-denied", "Admin access required.");
   }
@@ -362,12 +375,20 @@ export async function sendCampaignHandler(
   const campaignRef = db.collection("campaigns").doc();
   data.campaignId = campaignRef.id;
 
-  // Fan-out: every distinct saved token, remembered against its owner so
-  // dead tokens can be pruned from the right user doc afterwards.
+  // Fan-out: distinct saved tokens of marketing-opted-in users
+  // only, remembered against their owner so dead tokens can be
+  // pruned from the right user doc afterwards. Users without the
+  // opt-in are skipped and counted, never sent to.
   const usersSnap = await db.collection("users").get();
   const tokenOwner = new Map<string, string>();
+  let skippedNoConsent = 0;
   for (const doc of usersSnap.docs) {
     const tokens = (doc.data().fcmTokens as string[] | undefined) ?? [];
+    if (!tokens.length) continue;
+    if (!pushConsentFor(doc.data()).marketing) {
+      skippedNoConsent++;
+      continue;
+    }
     for (const t of tokens) {
       if (!tokenOwner.has(t)) tokenOwner.set(t, doc.id);
     }
@@ -432,11 +453,12 @@ export async function sendCampaignHandler(
     recipients: tokens.length,
     sent,
     failed,
+    skippedNoConsent,
     createdBy: createdBy ?? null,
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
 
-  return { recipients: tokens.length, sent, failed };
+  return { recipients: tokens.length, sent, failed, skippedNoConsent };
 }
 
 /**
@@ -632,4 +654,72 @@ export async function unbanUserHandler(
   }
   await batch.commit();
   return { banned: false as const };
+}
+
+/**
+ * Admin-only, one-time data minimization cleanup: deletes the
+ * demographic fields that `verifyAadhaarOtp` stored before KYC
+ * minimization (`dob`, `gender`, `careOf`, `address`,
+ * `yearOfBirth` on `kycVerifications/{uid}`, and `kycDob` on
+ * `users/{uid}`). New verifications no longer write them and
+ * strip them on re-verify; this sweeps the docs of users who
+ * verified earlier and have not verified since. Idempotent:
+ * docs without the fields are untouched, so re-running is
+ * harmless. `dryRun` (default true) only counts what would
+ * change. Run once with dryRun false after the minimization
+ * deploy, confirm the counts, then this handler can be removed.
+ */
+export async function cleanupLegacyKycFieldsHandler(
+  isAdmin: boolean,
+  input: { dryRun?: boolean }
+): Promise<{ dryRun: boolean; kycDocsCleaned: number; userDocsCleaned: number }> {
+  if (!isAdmin) {
+    throw new HttpsError("permission-denied", "Admin access required.");
+  }
+  const dryRun = input.dryRun !== false;
+  const db = admin.firestore();
+  const legacyKycFields = ["dob", "gender", "careOf", "address", "yearOfBirth"];
+  let kycDocsCleaned = 0;
+  let userDocsCleaned = 0;
+
+  const kycSnap = await db.collection("kycVerifications").get();
+  let batch = db.batch();
+  let inBatch = 0;
+  const flush = async () => {
+    if (inBatch > 0 && !dryRun) await batch.commit();
+    batch = db.batch();
+    inBatch = 0;
+  };
+  for (const doc of kycSnap.docs) {
+    const data = doc.data();
+    const present = legacyKycFields.filter((f) => f in data);
+    if (!present.length) continue;
+    kycDocsCleaned++;
+    if (!dryRun) {
+      const deletes: Record<string, admin.firestore.FieldValue> = {};
+      for (const f of present) {
+        deletes[f] = admin.firestore.FieldValue.delete();
+      }
+      batch.update(doc.ref, deletes);
+      inBatch++;
+      if (inBatch >= 400) await flush();
+    }
+  }
+  await flush();
+
+  const usersSnap = await db.collection("users").get();
+  for (const doc of usersSnap.docs) {
+    if (!("kycDob" in doc.data())) continue;
+    userDocsCleaned++;
+    if (!dryRun) {
+      batch.update(doc.ref, {
+        kycDob: admin.firestore.FieldValue.delete(),
+      });
+      inBatch++;
+      if (inBatch >= 400) await flush();
+    }
+  }
+  await flush();
+
+  return { dryRun, kycDocsCleaned, userDocsCleaned };
 }

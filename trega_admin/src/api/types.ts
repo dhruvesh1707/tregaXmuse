@@ -36,16 +36,23 @@ export type ReviewFlag =
   | 'new_seller_high_value'
   | 'price_below_market'
   | 'missing_video'
+  | 'content_filter'
   | 'location_unverified';
 
 /** Per-flag evidence in listings.reviewFlagDetails, e.g.
  * {duplicate_photo: {matchedListingId, distance},
- *  price_below_market: {median, sampleSize}}. */
+ *  price_below_market: {median, sampleSize},
+ *  content_filter: {categories, fields, matchCount}}. The content
+ * filter detail carries categories and counts only, never the
+ * matched text; read the listing itself for the wording. */
 export interface ReviewFlagDetail {
   matchedListingId?: string;
   distance?: number;
   median?: number;
   sampleSize?: number;
+  categories?: string[];
+  fields?: Record<string, string[]>;
+  matchCount?: number;
 }
 
 /** Minimal user summary, users/{uid} in Firestore. The rating and sales
@@ -63,6 +70,10 @@ export interface UserLite {
   ratingCount?: number;
   completedSales?: number;
   completedPurchases?: number;
+  /** Server-written block counters (Guideline 1.2): how many
+   * users this account blocked, and how many blocked it. */
+  blockedCount?: number;
+  blockedByCount?: number;
   banned?: boolean;
   /** Server-generated referral code (users.referralCode). */
   referralCode?: string;
@@ -296,13 +307,29 @@ export type ReportReason =
   | 'Spam or misleading'
   | 'Fraud or scam'
   | 'Inappropriate content'
-  | 'Wrong category';
+  | 'Wrong category'
+  | 'Abusive behavior'
+  | 'Abusive language';
 
-/** Listing report row (reports/{id}), enriched client-side.
- *  Reports are write-protected (firestore.rules denies update/delete, even
- *  for admins), the panel can only read them and act on the listing itself. */
+export type ReportTargetType = 'listing' | 'rating' | 'user';
+
+/** Report row (reports/{id}), enriched client-side. Reports cover
+ *  listings, ratings, and user profiles. Reports are write-protected
+ *  (firestore.rules denies update/delete, even for admins), the panel
+ *  can only read them and act on the target itself: take down the
+ *  listing, hide the rating, or ban the user. Legacy listing reports
+ *  without targetType read as listing reports. */
 export interface Report {
   id: string;
+  targetType: ReportTargetType;
+  targetId: string;
+  /** Human label for the target: listing title, reported user
+   * name, or a rating summary. */
+  targetLabel: string;
+  /** The user behind the target: listing seller, rating author,
+   * or the reported user. Empty when unknown. */
+  targetUserId: string;
+  targetUserName: string;
   listingId: string;
   listingTitle: string;
   reporterId: string;
@@ -447,6 +474,11 @@ export interface SupportTicket {
   listingTitle?: string;
   unreadForUser: boolean;
   unreadForAdmin: boolean;
+  /** Server-written content filter flag: the ticket text matched
+   * profanity, contact, or payment bait patterns. Flag only,
+   * support access is never refused. */
+  contentFlagged?: boolean;
+  contentFlagCategories?: string[];
   createdAt: string; // ISO
   updatedAt?: string; // ISO
   lastMessageAt?: string; // ISO
@@ -540,7 +572,7 @@ export interface ReferralPayoutTotals {
   flaggedCount: number;
 }
 
-/** campaigns/{id}, one broadcast push, written by the sendCampaign callable. */
+/** campaigns/{id}, one marketing push to opted-in users, written by the sendCampaign callable. */
 export interface Campaign {
   id: string;
   title: string;
@@ -553,5 +585,7 @@ export interface Campaign {
   recipients: number;
   sent: number;
   failed: number;
+  /** Users with a token skipped for lack of marketing opt-in. */
+  skippedNoConsent?: number;
   createdAt: string;
 }

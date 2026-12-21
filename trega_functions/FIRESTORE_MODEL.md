@@ -9,7 +9,7 @@ by design, negotiation happens through structured bids/offers.
 ### `users/{uid}` (uid = Firebase Auth uid)
 | Field | Type | Notes |
 |---|---|---|
-| phone | string | E.164, from Firebase phone auth |
+| phone | string | E.164, from Firebase phone auth (new accounts store the full `+91...` or other-country form; older Indian accounts may hold bare 10 digits, which the server normalizes to the same E.164 identity, see `normalizePhone` in `safety.ts`) |
 | name | string | display name |
 | avatarUrl | string? | Storage URL |
 | role | string | `buyer` \| `seller` \| `admin` |
@@ -17,7 +17,7 @@ by design, negotiation happens through structured bids/offers.
 | kycStatus | string | `unverified` \| `pending` \| `verified` \| `rejected` (server/admin-managed) |
 | kycNote | string? | admin note set on manual verify/reject via `setUserKycStatus` (shown in the admin panel) |
 | kycName | string? | from Aadhaar (on verified) |
-| kycDob | string? | from Aadhaar (on verified) |
+| kycAgeVerified | boolean? | true when Aadhaar verification proved the seller is 18 or older; the date of birth itself is never stored (legacy `kycDob` values are deleted by re-verification and by the one-time `cleanupLegacyKycFields` admin callable) |
 | ratingAvg | number | server-written average of visible ratings, 0 when none; maintained by `submitRating` / `hideRating` |
 | ratingCount | number | server-written count of visible ratings |
 | completedSales | number | server-written count of delivered sales; incremented by `confirmDelivery` and backfilled from orders by the publish checks when missing or stale |
@@ -29,7 +29,21 @@ by design, negotiation happens through structured bids/offers.
 | referredBy | string? | referrer uid, server-written once by `attributeReferral` inside the first 7 days; never changeable |
 | referredAt | timestamp? | when attribution landed |
 | referralRewardsEarned | number? | server-written count of Rs 100 referrer rewards earned; incremented in the same transaction that creates a referrer payout and capped by `flags.referralRewardCap` (default 10) |
+| blockedCount | number? | server-written count of users this account blocked; maintained by `blockUser` / `unblockUser` for admin visibility, never client-writable |
+| blockedByCount | number? | server-written count of accounts that blocked this one; same maintenance as `blockedCount`. The app never shows it to the blocked user |
+| fcmTokens | string[]? | device push tokens, client-written via `saveFcmToken`; dead tokens are pruned server-side after FCM rejects them |
+| fcmTokenUpdatedAt | timestamp? | last token save |
+| settings.pushTransactional | boolean? | "Order and offer updates" push choice (bids, offers, orders, delivery, other activity); default true; the legacy `settings.notifications` key is read as this choice when absent and kept in sync by the app |
+| settings.pushMarketing | boolean? | "Offers and promotions" push opt-in; default false; `sendCampaign` sends only to users where this is true |
 | createdAt | timestamp | |
+
+Push consent is enforced server-side on every send:
+`onNotificationCreate` skips the tray push when
+`pushTransactional` is off (the inbox doc still stands), and
+`sendCampaign` skips users without the marketing opt-in,
+counting them as `skippedNoConsent` on the `campaigns` doc.
+The client update allow-list already covers the whole
+`settings` map, so no rules change is needed for these keys.
 
 The client update allow-list in `firestore.rules` is unchanged, so
 none of the aggregate or ban fields above are client-writable, and
@@ -65,6 +79,35 @@ forms; a failed lookup leaves both fields manually editable. Offer cards
 show counterparty names by reading the public `users/{uid}` profile
 client-side (bid docs carry ids only); the listing seller card shows
 `avatarUrl` when set.
+
+### `users/{uid}/blocked/{blockedUid}`, block list (Guideline 1.2)
+
+| Field | Type | Notes |
+|---|---|---|
+| blockedUid | string | the blocked user's uid, same as the doc ID; stored so collection group reads never parse paths |
+| blockedAt | timestamp | server-set at block time |
+
+Doc ID is the blocked user's uid, so one block per pair per
+direction. The owner reads their own list (the app hides blocked
+sellers' listings from feeds, search, category pages, wishlist,
+and recently viewed, and shows a blocked state with an unblock
+action on the listing page). Admins may read for support. Writes
+go only through the `blockUser` / `unblockUser` callables
+(`firestore.rules` denies direct client writes), because blocking
+must also reject open bids between the pair and maintain
+`blockedCount` / `blockedByCount` on both user docs in one
+transaction. Nobody can read another user's block list, and the
+blocked user is never notified: `placeBid` and `acceptBid` refuse
+with one neutral message ("This offer cannot be placed.") that
+does not reveal who blocked whom, and auto-rejected bids carry no
+block marker. Blocking ends open offers between the pair at block
+time; accepted offers and orders complete normally, and ratings
+still follow completed orders (refusing them would let a seller
+dodge an honest rating by blocking after delivery; rating text
+passes the content filter and ratings can be reported and
+hidden). Account deletion removes the user's own blocks, blocks
+other users hold against them, and the matching counter changes.
+Rate tier `blocks` (30/hour).
 
 ### `categories/{id}`
 | Field | Type | Notes |
@@ -213,8 +256,8 @@ false` for clients).
 | videoPosterUrl | string? | Storage URL of the video poster frame |
 | videoDurationSec | number? | video length in seconds, client-reported |
 | photoHashes | string[]? | one 64-bit dHash per photo as 16-char hex, computed client-side at publish; the server compares them for duplicate detection |
-| reviewFlags | string[]? | server-written only. Values: `duplicate_photo`, `duplicate_serial`, `new_seller_high_value`, `price_below_market`, `missing_video`, `location_unverified`. All but `location_unverified` route the listing to `pending` |
-| reviewFlagDetails | map? | server-written detail per flag, e.g. `{duplicate_photo: {matchedListingId, distance}, price_below_market: {median, sampleSize, price}}` |
+| reviewFlags | string[]? | server-written only. Values: `duplicate_photo`, `duplicate_serial`, `new_seller_high_value`, `price_below_market`, `missing_video`, `content_filter`, `location_unverified`. All but `location_unverified` route the listing to `pending` |
+| reviewFlagDetails | map? | server-written detail per flag, e.g. `{duplicate_photo: {matchedListingId, distance}, price_below_market: {median, sampleSize, price}, content_filter: {categories, fields, matchCount}}`. The content filter detail carries categories, fields, and counts only, never matched text |
 | checksDoneAt | timestamp? | server-written when the publish safety checks ran; guards them to exactly one run |
 | serialMasked | string? | last 4 chars of the serial as `....1234`; the full serial lives only in `private/details` |
 | pickupLatApprox / pickupLngApprox | number? | pickup coordinates rounded to 2 decimal places (about a 1 km grid) for public distance buckets |
@@ -223,7 +266,7 @@ false` for clients).
 | priceUpdatedAt | timestamp? | server-set on price edit |
 | rankScore | number? | server-computed search relevance score, 0 to 100; see the formula below. Absent on listings published before commit 2 until a price edit or a seller rating recomputes it |
 | rankScoreAt | timestamp? | when `rankScore` was last computed |
-| status | string | `draft` → `live` → `sold` → `archived` (48h after payment), `pending` (publish checks or an admin hold routed it to review), or `rejected` |
+| status | string | `draft` → `live` → `sold` → `archived` (48h after payment), `pending` (publish checks, a content recheck after a text edit, or an admin hold routed it to review), or `rejected` |
 | rejectionReason | string? | set when flagged/rejected |
 | acceptedBidId | string? | bids/{id} once seller accepts an offer |
 | soldTo | string? | buyer uid, set when payment succeeds; gates who may still read the listing after it archives |
@@ -264,13 +307,35 @@ when any routing flag fires (`missing_video` while
 seller above Rs 20,000, `duplicate_photo` at Hamming distance 6 or
 less against another seller's live or pending listing in the newest
 500, `duplicate_serial` via `serialIndex`, `price_below_market`
-below 0.3 of the category median with at least 8 samples); `live`
+below 0.3 of the category median with at least 8 samples,
+`content_filter` when the seller written text matches the
+server-side content filter); `live`
 otherwise. `location_unverified` (pickup point not from GPS) is an
 admin visibility flag and never routes alone. The admin inbox
 notification reflects the outcome and the flags, and the seller is
 notified when a listing lands in pending or rejected. Going live
 (through the checks or an admin approval) refreshes
 `categoryStats` and notifies matching saved searches.
+
+Content filter (`contentFilter.ts`, Guideline 1.2): the publish
+checks scan the title, description, and spec values for
+profanity (English and common Hinglish transliterations),
+prohibited items (weapons, drugs, tobacco and vape, alcohol,
+counterfeit bait), contact details (Indian mobile numbers, UPI
+ids, email addresses, links, chat handles), and off-platform
+payment bait. A match routes to `pending` with the
+`content_filter` flag and a seller notification naming the rule
+that matched; it never auto-rejects, because false positives on
+brand and model names are real. Because rules let the owner edit
+listing text after publish, `onListingUpdate` re-runs the filter
+whenever the title, description, or specs change on a checked
+listing (`recheckContent` in `safety.ts`): flagged text pulls a
+live listing back to `pending`, and clean text clears the flag
+and returns the listing to `live` when no other routing flag
+holds it. Rating text with profanity, contact details, or
+payment bait is refused with a reword message (`submitRating`);
+support text is only flagged on the ticket (`contentFlagged`),
+never refused.
 
 Search rank score (`rankScore`, commit 2, computed in `safety.ts`):
 the server scores every listing 0 to 100 for the app's
@@ -582,6 +647,8 @@ reads their own tickets and messages, admins read all
 | status | string | `open` (waiting on the team) \| `answered` (team replied last) \| `closed` |
 | orderId / listingId | string? | optional linked order (must be the caller's) or listing |
 | unreadForUser / unreadForAdmin | boolean | set by whichever side replied last; cleared on close |
+| contentFlagged | boolean | server-written: subject or message text matched the content filter. Flag only, support access is never refused. Sticky once true |
+| contentFlagCategories | string[]? | filter categories that matched (`profanity`, `prohibited_item`, `contact_info`, `off_platform`), present only when flagged |
 | createdAt / updatedAt / lastMessageAt | timestamp | |
 | closedAt / closedBy | timestamp? / string? | `admin` or `user` |
 
@@ -737,8 +804,9 @@ Functions only, no client reads or writes.
 |---|---|---|
 | refId | string? | BulkPe reference (opaque, safe) |
 | status | string | `otp_sent` \| `verified` \| `failed` |
-| name / dob / gender / careOf | string? | from Aadhaar on VALID |
-| address / yearOfBirth | string? | from Aadhaar on VALID |
+| name | string? | from Aadhaar on VALID, the only provider demographic kept |
+| ageVerified | boolean? | true when the provider date of birth proved the seller is 18 or older; the date of birth is computed in memory at verify time and never stored. Date of birth, gender, care-of and address are not persisted (legacy values are deleted on re-verify and by `cleanupLegacyKycFields`) |
+| failureReason | string? | `under_18` when verification failed the 18-plus gate, `age_unproven` when the provider response could not prove age; absent on success |
 | requestedAt / verifiedAt / failedAt | timestamp? | |
 | consentAt | timestamp? | set on OTP request, the app gates the Aadhaar field behind an explicit consent checkbox, so requesting the OTP means consent was given |
 | aadhaarFingerprint | string? | salted HMAC-SHA256 of the Aadhaar (never the number); used for the duplicate-KYC check |
@@ -784,7 +852,11 @@ Never store `photo_link` / XML blobs here.
 
 Push delivery is async (perf fix, 2026-11-13): callables only write the
 inbox doc and return. The `onNotificationCreate` trigger fires on every
-new doc and sends the matching FCM push, claimed via `pushSent`.
+new doc and sends the matching FCM push, claimed via `pushSent`. The
+push honors `settings.pushTransactional` (legacy
+`settings.notifications` as fallback): when off, the inbox doc stands
+and only the tray push is skipped. Campaign pushes are separate,
+marketing-opt-in only, and never enter the inbox.
 
 Tap targets (see `trega_app/lib/core/notifications/notification_router.dart`):
 `bid_received` → Offers Received tab · `outbid` → listing detail ·
@@ -863,19 +935,36 @@ Writers (in `trega_functions/src/shiprocket.ts`):
   delivery (with the 72-hour window note), and to both parties on a
   return.
 
-### `reports/{listingId}_{reporterId}` (user-submitted, reactive moderation)
+### `reports/{reportId}` (user-submitted, reactive moderation)
+
+Reports cover listings, ratings, and user profiles (Guideline
+1.2). Doc IDs guarantee one report per user per target: listings
+keep the legacy `{listingId}_{reporterId}`, ratings use
+`rating_{ratingId}_{reporterId}`, users use
+`user_{targetUid}_{reporterId}`.
 
 | Field | Type | Notes |
 |---|---|---|
-| listingId | string | |
+| targetType | string | `listing` \| `rating` \| `user`. Absent only on legacy listing reports from builds before targetType shipped; readers treat absent as `listing` |
+| targetId | string | the reported listing, rating, or user ID |
+| listingId | string? | listing reports only, equal to `targetId`; kept so older readers and the deletion sweep keep working |
 | reporterId | string | users/{uid}, must equal the writer's uid |
-| reason | string | fixed set: Spam or misleading / Fraud or scam / Inappropriate content / Wrong category |
-| createdAt | timestamp | |
+| reason | string | fixed set: Spam or misleading / Fraud or scam / Inappropriate content / Wrong category / Abusive behavior / Abusive language |
+| createdAt | timestamp | must equal the server time (`request.time` in rules) |
 
-Doc ID guarantees one report per user per listing. Clients may only
-create; reads are admin-only (`firestore.rules`).
+Clients may only create; reads are admin-only
+(`firestore.rules`). The create rule validates the doc ID
+pattern, the reason set, and that the target exists, so invented
+target IDs cannot flood the moderation queue. Moderation acts on
+the target: listing reports take the listing down through
+`reviewListing`, rating reports hide the rating through
+`hideRating`, user reports lead to `banUser` where warranted.
+The terms commit to acting on reports within 24 hours, so the
+queue is staffed to that standard. Account deletion removes
+reports the user filed and reports about the user, their
+listings, and ratings they received.
 
-### `campaigns/{id}` (broadcast push history, server-written)
+### `campaigns/{id}` (marketing push history, server-written)
 
 | Field | Type | Notes |
 |---|---|---|
@@ -883,12 +972,15 @@ create; reads are admin-only (`firestore.rules`).
 | imageUrl | string? | https image shown in the Android push |
 | linkType | string | `none` \| `listing` \| `category` |
 | listingId / categoryId / categoryName | string? | deep-link target |
-| recipients / sent / failed | number | distinct-token audience + FCM delivery counts |
+| recipients / sent / failed | number | distinct-token audience among marketing-opted-in users (`settings.pushMarketing === true`) + FCM delivery counts |
+| skippedNoConsent | number? | users holding a token who were not sent to because they have not opted in to marketing pushes |
 | createdBy | string? | admin uid |
 | createdAt | timestamp | |
 
 Written only by the `sendCampaign` callable; admin-read only in rules.
-One doc per broadcast, this is the admin panel's campaign history.
+One doc per send, this is the admin panel's campaign history. Campaign
+pushes are promotional: only users who opted in under Settings
+(`pushMarketing`) receive them.
 
 ### `reviews/{id}`
 | Field | Type | Notes |
@@ -904,7 +996,9 @@ One doc per broadcast, this is the admin panel's campaign history.
 Offer / checkout flow (`trega_functions/src/marketplace.ts`, `payments.ts`):
 
 - `placeBid({listingId, amount})`, guards: listing must be `live`; buyer must
-  not be the seller; at most **one open offer per buyer per listing** (a
+  not be the seller; neither side may have blocked the other (a
+  block in either direction refuses with the neutral message
+  "This offer cannot be placed."); at most **one open offer per buyer per listing** (a
   rejected buyer may offer again). No Aadhaar gate for buyers since
   2026-11-04 (KYC is sellers-only; buyers are phone-OTP verified). Writes the bid (`status: open`) and bumps
   `highestBid`/`bidCount` when appropriate.
@@ -1052,9 +1146,20 @@ Safety, ratings and alerts (feature build 2026-12-19, `safety.ts`,
 - `submitRating({orderId, stars, text?})`, buyer or seller of a
   delivered order (`deliveredAt` set or status `delivered`), one
   rating per side, refused while `flags.ratingsEnabled` is off.
+  Rating text matching the content filter (profanity, contact
+  details, payment bait) is refused with a reword message.
   Updates the ratee aggregates transactionally, notifies them
   (`rating_received`), and recomputes `rankScore` for the ratee
   seller's live listings. Rate tier `ratings`.
+- `blockUser({targetUid})` / `unblockUser({targetUid})`, any
+  signed-in user, self-block refused. Block writes
+  `users/{uid}/blocked/{targetUid}`, maintains `blockedCount` /
+  `blockedByCount`, and rejects every open bid between the pair
+  in both directions with neutral rejection notices; accepted
+  offers and orders are untouched. Unblock deletes the block doc
+  and decrements the counters; rejected offers stay rejected.
+  Both are idempotent. Rate tier `blocks`. See the blocked
+  subcollection section above for the full rule set.
 - `saveSearch({query?, categoryId?, maxPrice?, city?})` and
   `deleteSavedSearch({searchId})`, owner only, cap 10 saved searches
   per user. Rate tier `savedSearches`.

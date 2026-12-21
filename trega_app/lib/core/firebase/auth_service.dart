@@ -11,7 +11,9 @@ import 'firestore_service.dart';
 /// Phone-OTP authentication backed by Firebase Auth.
 ///
 /// Flow:
-///  1. [sendOtp], Firebase sends an SMS to `+91 <phone>`. The returned
+///  1. [sendOtp], Firebase sends an SMS to the full E.164 number
+///     (country code defaults to +91, editable on the login
+///     screen). The returned
 ///     verificationId is held by the UI (or this service) for step 2.
 ///  2. [verifyOtp], builds a [PhoneAuthCredential] from verificationId + the
 ///     6-digit SMS code and signs in. On first sign-in a `users/{uid}` doc is
@@ -103,10 +105,44 @@ class AuthService {
 
   Stream<User?> authStateChanges() => _auth.authStateChanges();
 
+  /// Builds a full E.164 number from a country code and a
+  /// national number as typed, or returns null when the pair
+  /// cannot be a valid E.164 number. Spaces, dashes and other
+  /// formatting are stripped. Indian numbers get one courtesy:
+  /// a trunk `0` (`098765 43210`) is dropped. Validation is the
+  /// E.164 shape only (plus, a non-zero country code of 1 to 3
+  /// digits, 7 to 15 digits total; exactly 10 national digits
+  /// for +91), so Firebase test numbers used in App Review
+  /// (for example +1 650-555-xxxx or a +91 test number with a
+  /// fixed code) pass exactly like real numbers. Whether a
+  /// number is a test number is decided by Firebase Auth from
+  /// the console configuration, never by the app.
+  static String? e164For(String countryCode, String phoneNumber) {
+    final codeDigits = countryCode.replaceAll(RegExp(r'[^0-9]'), '');
+    var national = phoneNumber.replaceAll(RegExp(r'[^0-9]'), '');
+    if (codeDigits.isEmpty ||
+        codeDigits.length > 3 ||
+        codeDigits.startsWith('0')) {
+      return null;
+    }
+    if (codeDigits == '91' &&
+        national.length == 11 &&
+        national.startsWith('0')) {
+      national = national.substring(1);
+    }
+    if (codeDigits == '91' && national.length != 10) return null;
+    if (national.length < 6) return null;
+    final total = codeDigits.length + national.length;
+    if (total < 7 || total > 15) return null;
+    return '+$codeDigits$national';
+  }
+
   /// Sends an OTP to the given phone number. [countryCode] defaults to
   /// +91; the login screen lets it be changed so full international
   /// numbers (including Firebase test numbers used in App Review) can
-  /// be entered.
+  /// be entered. The number is normalized to E.164 first; an
+  /// unusable number fails through [onError] without calling
+  /// Firebase.
   ///
   /// Calls [onCodeSent] with the verificationId when the SMS is dispatched.
   /// [onAutoVerified] fires on Android auto-retrieval / instant verification.
@@ -117,7 +153,11 @@ class AuthService {
     required void Function(String message) onError,
     void Function(PhoneAuthCredential credential)? onAutoVerified,
   }) async {
-    final fullPhone = '$countryCode$phoneNumber';
+    final fullPhone = e164For(countryCode, phoneNumber);
+    if (fullPhone == null) {
+      onError('Enter a valid mobile number.');
+      return;
+    }
     await _auth.verifyPhoneNumber(
       phoneNumber: fullPhone,
       timeout: const Duration(seconds: 60),
@@ -180,8 +220,13 @@ class AuthService {
     final isNewUser =
         await _firestore.ensureUser(firebaseUser.uid, phone: phoneNumber);
     // Register this device for push notifications (best-effort; never
-    // blocks sign-in). Token refreshes are picked up for the session.
-    unawaited(_registerFcmToken(firebaseUser.uid));
+    // blocks sign-in). Sign-in never pops the system permission
+    // prompt on its own: the login screen explains notifications
+    // first (pre-prompt) and only an explicit Allow asks the
+    // system. When permission was already granted earlier, the
+    // token is saved straight away. Token refreshes are picked
+    // up for the session.
+    unawaited(registerFcmTokenIfPermitted(firebaseUser.uid));
 
     final stored = await _firestore.getUser(firebaseUser.uid);
     final appUser = stored ??
@@ -200,23 +245,73 @@ class AuthService {
   /// VAPID key), push targets Android/iOS in v1.
   static bool _fcmRefreshHooked = false;
 
-  Future<void> _registerFcmToken(String uid) async {
+  static const _kPushPrePromptSeen = 'trega_push_preprompt_seen';
+
+  /// Whether the one-time notifications explanation (pre-prompt)
+  /// has already been shown on this device.
+  static Future<bool> pushPrePromptSeen() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kPushPrePromptSeen) ?? false;
+  }
+
+  static Future<void> markPushPrePromptSeen() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kPushPrePromptSeen, true);
+  }
+
+  /// Current system notification permission, without prompting.
+  Future<AuthorizationStatus> pushPermissionStatus() async {
+    if (kIsWeb) return AuthorizationStatus.notDetermined;
+    final settings =
+        await FirebaseMessaging.instance.getNotificationSettings();
+    return settings.authorizationStatus;
+  }
+
+  /// Saves the device token when notification permission is
+  /// already granted. Never prompts; safe to call at sign-in.
+  Future<void> registerFcmTokenIfPermitted(String uid) async {
+    try {
+      if (kIsWeb) return;
+      final status = await pushPermissionStatus();
+      if (status != AuthorizationStatus.authorized &&
+          status != AuthorizationStatus.provisional) {
+        return;
+      }
+      await _saveFcmToken(uid);
+    } catch (e) {
+      debugPrint('FCM token registration skipped: $e');
+    }
+  }
+
+  /// Asks the system for notification permission (only ever
+  /// called after the user tapped Allow on the pre-prompt, or
+  /// turned a notification toggle on in Settings) and saves the
+  /// token when granted.
+  Future<void> requestPushPermissionAndRegister(String uid) async {
     try {
       if (kIsWeb) return;
       final messaging = FirebaseMessaging.instance;
-      await messaging.requestPermission();
-      final token = await messaging.getToken();
-      if (token != null) {
-        await _firestore.saveFcmToken(uid, token);
-      }
-      if (!_fcmRefreshHooked) {
-        _fcmRefreshHooked = true;
-        messaging.onTokenRefresh.listen((t) {
-          _firestore.saveFcmToken(uid, t).catchError((_) {});
-        });
+      final settings = await messaging.requestPermission();
+      if (settings.authorizationStatus == AuthorizationStatus.authorized ||
+          settings.authorizationStatus == AuthorizationStatus.provisional) {
+        await _saveFcmToken(uid);
       }
     } catch (e) {
       debugPrint('FCM token registration skipped: $e');
+    }
+  }
+
+  Future<void> _saveFcmToken(String uid) async {
+    final messaging = FirebaseMessaging.instance;
+    final token = await messaging.getToken();
+    if (token != null) {
+      await _firestore.saveFcmToken(uid, token);
+    }
+    if (!_fcmRefreshHooked) {
+      _fcmRefreshHooked = true;
+      messaging.onTokenRefresh.listen((t) {
+        _firestore.saveFcmToken(uid, t).catchError((_) {});
+      });
     }
   }
 

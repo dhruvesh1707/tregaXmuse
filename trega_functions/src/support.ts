@@ -2,6 +2,7 @@ import * as admin from "firebase-admin";
 import { HttpsError } from "firebase-functions/v2/https";
 import { assertDocId, assertOptionalText, assertText } from "./validate";
 import { queueNotification, NotificationType } from "./notify";
+import { scanText } from "./contentFilter";
 
 /**
  * In-app support tickets: users talk to the Trega team, never to
@@ -120,6 +121,16 @@ export async function createSupportTicketHandler(
     }
   }
 
+  // Content filter (Guideline 1.2): support text is scanned only
+  // to flag the ticket for admin attention. Support access is
+  // never refused, a user describing a scam may quote the exact
+  // words that tripped the filter.
+  const subjectScan = scanText(subject);
+  const textScan = scanText(text);
+  const flagCategories = [
+    ...new Set([...subjectScan.categories, ...textScan.categories]),
+  ];
+
   const ticketRef = db.collection("supportTickets").doc();
   const batch = db.batch();
   batch.set(ticketRef, {
@@ -127,6 +138,10 @@ export async function createSupportTicketHandler(
     category,
     subject,
     status: "open",
+    contentFlagged: flagCategories.length > 0,
+    ...(flagCategories.length > 0
+      ? { contentFlagCategories: flagCategories }
+      : {}),
     ...(orderId !== null ? { orderId } : {}),
     ...(listingId !== null ? { listingId } : {}),
     unreadForUser: false,
@@ -188,10 +203,27 @@ export async function replySupportTicketHandler(
     ...(photoUrl !== null ? { photoUrl } : {}),
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
+  // Same flag-only scan as ticket creation, sticky once set: a
+  // later clean reply never clears the flag, so the admin queue
+  // keeps the context that the thread contained flagged text.
+  const replyScan = isAdmin ? null : scanText(text);
+  const replyFlagged = (replyScan?.categories.length ?? 0) > 0;
   batch.update(ticketRef, {
     status: isAdmin ? "answered" : "open",
     unreadForUser: isAdmin,
     unreadForAdmin: !isAdmin,
+    ...(replyFlagged
+      ? {
+          contentFlagged: true,
+          contentFlagCategories: [
+            ...new Set([
+              ...((ticket.contentFlagCategories as string[] | undefined) ??
+                []),
+              ...(replyScan?.categories ?? []),
+            ]),
+          ],
+        }
+      : {}),
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     lastMessageAt: admin.firestore.FieldValue.serverTimestamp(),
   });

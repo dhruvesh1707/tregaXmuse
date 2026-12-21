@@ -515,13 +515,19 @@ export async function processReferralRewardsHandler(): Promise<{
     const inviteeUid = referralDoc.id;
     const referrerUid = referral.referrerUid as string | undefined;
     if (!referrerUid) continue;
+    // Account deletion anonymizes the referrer link instead of
+    // deleting the invitee record. A deleted referrer earns
+    // nothing, but the invitee side of the reward still pays.
+    const referrerDeleted = referrerUid === "deleted-user";
 
     const [inviteeSnap, referrerSnap] = await Promise.all([
       db.collection("users").doc(inviteeUid).get(),
-      db.collection("users").doc(referrerUid).get(),
+      referrerDeleted
+        ? Promise.resolve(null)
+        : db.collection("users").doc(referrerUid).get(),
     ]);
     const invitee = inviteeSnap.data();
-    const referrer = referrerSnap.data();
+    const referrer = referrerSnap?.data();
 
     const blockWith = async (
       blockReason: string,
@@ -536,7 +542,7 @@ export async function processReferralRewardsHandler(): Promise<{
       blocked++;
     };
 
-    if (!inviteeSnap.exists || !referrerSnap.exists) {
+    if (!inviteeSnap.exists || (!referrerDeleted && !referrerSnap?.exists)) {
       await blockWith("account_missing");
       continue;
     }
@@ -622,7 +628,9 @@ export async function processReferralRewardsHandler(): Promise<{
 
     const orderId = qualifying.id;
     const [referrerSeed, inviteeSeed] = await Promise.all([
-      payoutSeedFor(db, referrerUid, "referrer"),
+      referrerDeleted
+        ? Promise.resolve(null)
+        : payoutSeedFor(db, referrerUid, "referrer"),
       payoutSeedFor(db, inviteeUid, "invitee"),
     ]);
 
@@ -637,11 +645,14 @@ export async function processReferralRewardsHandler(): Promise<{
       const status = fresh.data()?.status;
       if (status !== "attributed" && status !== "ordered") return false;
       const referrerRef = db.collection("users").doc(referrerUid);
-      const referrerTxSnap = await tx.get(referrerRef);
-      const earnedRaw = referrerTxSnap.data()?.referralRewardsEarned;
+      const referrerTxSnap = referrerDeleted
+        ? null
+        : await tx.get(referrerRef);
+      const earnedRaw = referrerTxSnap?.data()?.referralRewardsEarned;
       const earned = typeof earnedRaw === "number" ? earnedRaw : 0;
       wasCapped = earned >= rewardCap;
-      const seeds = wasCapped ? [inviteeSeed] : [referrerSeed, inviteeSeed];
+      const seeds =
+        wasCapped || !referrerSeed ? [inviteeSeed] : [referrerSeed, inviteeSeed];
       for (const seed of seeds) {
         const payoutRef = db
           .collection("referralPayouts")
@@ -679,7 +690,7 @@ export async function processReferralRewardsHandler(): Promise<{
           }
         );
       }
-      if (!wasCapped) {
+      if (!wasCapped && referrerSeed) {
         // The cap counter moves in the same transaction as the
         // referrer payout, so the count can never drift from the
         // payouts actually created.
@@ -689,10 +700,12 @@ export async function processReferralRewardsHandler(): Promise<{
         });
       }
       tx.update(referralDoc.ref, {
-        status: wasCapped ? "rewarded_invitee_only" : "rewarded",
+        status:
+          wasCapped || !referrerSeed ? "rewarded_invitee_only" : "rewarded",
         qualifyingOrderId: orderId,
         rewardedAt: admin.firestore.FieldValue.serverTimestamp(),
         ...(wasCapped ? { referrerCapped: true } : {}),
+        ...(referrerDeleted ? { referrerDeleted: true } : {}),
       });
       return true;
     });

@@ -66,10 +66,12 @@ import {
   updateListingPickupHandler,
 } from "./marketplace";
 import { hideRatingHandler, submitRatingHandler } from "./ratings";
+import { blockUserHandler, unblockUserHandler } from "./blocks";
 import { deleteSavedSearchHandler, saveSearchHandler } from "./alerts";
 import {
   banUserHandler,
   bootstrapAdminHandler,
+  cleanupLegacyKycFieldsHandler,
   sendCampaignHandler,
   setUserKycStatusHandler,
   unbanUserHandler,
@@ -472,6 +474,25 @@ export const submitRating = onCall(async (request) => {
   });
 });
 
+/**
+ * Block a user (Guideline 1.2): hides their listings from the
+ * caller, refuses offers between the pair in both directions, and
+ * rejects open offers between the pair at block time. The blocked
+ * user is never notified. Unblock restores visibility; rejected
+ * offers stay rejected and a fresh offer may be sent.
+ */
+export const blockUser = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("blocks", { uid, ip: ipOf(request) });
+  return blockUserHandler(uid, { targetUid: request.data?.targetUid });
+});
+
+export const unblockUser = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("blocks", { uid, ip: ipOf(request) });
+  return unblockUserHandler(uid, { targetUid: request.data?.targetUid });
+});
+
 /** Save a search (query plus optional category, price cap, city). */
 export const saveSearch = onCall(async (request) => {
   const uid = requireAuthUid(request);
@@ -528,14 +549,14 @@ export const setUserKycStatus = onCall(async (request) => {
 });
 
 /**
- * Broadcast a custom campaign push (text + optional image + optional
- * listing/category deep link) to every user with a saved FCM token.
+ * Send a custom campaign push (text + optional image + optional
+ * listing/category deep link) to users who opted in to marketing
+ * pushes.
  * Admin claim required; one `campaigns` doc is kept as history.
  */
 export const sendCampaign = onCall(async (request) => {
   const uid = requireAuthUid(request);
-  await rateLimit("adminOps", { uid, ip: ipOf(request) });
-  const isAdmin = request.auth?.token?.admin === true;
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });  const isAdmin = request.auth?.token?.admin === true;
   return sendCampaignHandler(isAdmin, uid, {
     title: request.data?.title,
     body: request.data?.body,
@@ -543,6 +564,20 @@ export const sendCampaign = onCall(async (request) => {
     linkType: request.data?.linkType,
     listingId: request.data?.listingId,
     categoryId: request.data?.categoryId,
+  });
+});
+
+/**
+ * Admin-only one-time cleanup of pre-minimization KYC fields
+ * (see cleanupLegacyKycFieldsHandler). Defaults to a dry run
+ * that only reports counts.
+ */
+export const cleanupLegacyKycFields = onCall(async (request) => {
+  const uid = requireAuthUid(request);
+  await rateLimit("adminOps", { uid, ip: ipOf(request) });
+  const isAdmin = request.auth?.token?.admin === true;
+  return cleanupLegacyKycFieldsHandler(isAdmin, {
+    dryRun: request.data?.dryRun,
   });
 });
 

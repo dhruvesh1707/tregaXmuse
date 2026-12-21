@@ -199,6 +199,14 @@ export default function Support() {
                         <span className="min-w-0 flex-1 truncate text-sm font-medium text-stone-900">
                           {t.subject || 'No subject'}
                         </span>
+                        {t.contentFlagged && (
+                          <span
+                            className="inline-flex shrink-0 items-center rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-800 ring-1 ring-inset ring-red-200"
+                            title={`Content filter: ${(t.contentFlagCategories ?? []).join(', ') || 'flagged text'}`}
+                          >
+                            Flagged text
+                          </span>
+                        )}
                         <StatusBadge value={t.category} />
                       </div>
                       <div className="mt-1 text-xs text-stone-500">
@@ -251,6 +259,11 @@ export default function Support() {
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-stone-500">
                     <StatusBadge value={selected.status} />
                     <StatusBadge value={selected.category} />
+                    {selected.contentFlagged && (
+                      <span className="inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-800 ring-1 ring-inset ring-red-200">
+                        Flagged text: {(selected.contentFlagCategories ?? []).join(', ') || 'content filter'}
+                      </span>
+                    )}
                     <span>{selected.userName}</span>
                     <span title={formatDateTime(selected.createdAt)}>
                       opened {timeAgo(selected.createdAt)}

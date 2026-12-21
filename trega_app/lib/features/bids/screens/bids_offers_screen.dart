@@ -20,6 +20,7 @@ import '../../../core/utils/format.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/motion.dart';
 import '../../../core/widgets/no_internet_state.dart';
+import '../../../core/widgets/safety_actions.dart';
 import '../../../core/widgets/status_chip.dart';
 import '../../../core/widgets/trega_button.dart';
 import '../../../core/widgets/trega_toast.dart';
@@ -835,6 +836,22 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
     }
   }
 
+  /// Blocks the buyer behind this offer (Guideline 1.2). The
+  /// server rejects their open offers and stops new ones; the
+  /// buyer is not told. Accepted offers and orders are untouched,
+  /// so this entry point sits on open offers only.
+  Future<void> _blockBuyer(
+      BuildContext context, WidgetRef ref, Bid bid,) async {
+    final buyer = await ref.read(firestoreServiceProvider).getUser(bid.buyerId);
+    if (!context.mounted) return;
+    await confirmAndBlockUser(
+      context,
+      ref,
+      targetUid: bid.buyerId,
+      targetName: buyer?.name,
+    );
+  }
+
   Future<void> _reject(
       BuildContext context, WidgetRef ref, Bid bid,) async {
     if (isDeviceOffline) {
@@ -1042,6 +1059,12 @@ class _ListingOffersGroupState extends ConsumerState<_ListingOffersGroup> {
                 busy: _busyIds.contains(open[i].id),
                 onAccept: () => _accept(context, ref, open[i]),
                 onReject: () => _reject(context, ref, open[i]),
+                onBlockBuyer: () => _blockBuyer(context, ref, open[i]),
+                onReportBuyer: () => reportUserFlow(
+                  context,
+                  ref,
+                  targetUid: open[i].buyerId,
+                ),
               ),
               if (i < open.length - 1) const SizedBox(height: 8),
             ],
@@ -1225,12 +1248,16 @@ class _OfferRow extends StatelessWidget {
   final bool busy;
   final VoidCallback onAccept;
   final VoidCallback onReject;
+  final VoidCallback onBlockBuyer;
+  final VoidCallback onReportBuyer;
 
   const _OfferRow({
     required this.bid,
     required this.busy,
     required this.onAccept,
     required this.onReject,
+    required this.onBlockBuyer,
+    required this.onReportBuyer,
   });
 
   @override
@@ -1306,6 +1333,44 @@ class _OfferRow extends StatelessWidget {
                   color: AppColors.primary,
                   fontWeight: FontWeight.bold,
                 ),
+              ),
+              // Safety menu (Guideline 1.2): report or block this
+              // buyer. Blocking stops their offers and cancels
+              // the open ones; they are not told.
+              PopupMenuButton<String>(
+                icon: const Icon(
+                  PhosphorIconsRegular.dotsThree,
+                  color: AppColors.textSecondary,
+                  size: 20,
+                ),
+                tooltip: 'Buyer options',
+                padding: EdgeInsets.zero,
+                onSelected: (value) {
+                  if (value == 'block') onBlockBuyer();
+                  if (value == 'report') onReportBuyer();
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem<String>(
+                    value: 'report',
+                    child: Row(
+                      children: [
+                        Icon(PhosphorIconsRegular.flag, size: 18),
+                        SizedBox(width: 10),
+                        Text('Report buyer'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'block',
+                    child: Row(
+                      children: [
+                        Icon(PhosphorIconsRegular.prohibit, size: 18),
+                        SizedBox(width: 10),
+                        Text('Block buyer'),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
