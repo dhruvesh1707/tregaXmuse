@@ -26,6 +26,11 @@ name: Android release (AAB + APK)
 
 on:
   workflow_dispatch: # manual trigger only
+    inputs:
+      build_number:
+        description: "Optional versionCode override (e.g. 11 for Play). Empty uses pubspec version."
+        required: false
+        default: ""
 
 concurrency:
   group: android-release-${{ github.ref }}
@@ -68,11 +73,22 @@ jobs:
         working-directory: trega_app
 
       - name: Build release AAB
-        run: flutter build appbundle --release
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.build_number }}" ]; then
+            ARGS="--build-name=1.0.0 --build-number=${{ inputs.build_number }}"
+            echo "Building with version override: 1.0.0+${{ inputs.build_number }}"
+          fi
+          flutter build appbundle --release $ARGS
         working-directory: trega_app
 
       - name: Build release APK
-        run: flutter build apk --release
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.build_number }}" ]; then
+            ARGS="--build-name=1.0.0 --build-number=${{ inputs.build_number }}"
+          fi
+          flutter build apk --release $ARGS
         working-directory: trega_app
 
       - name: Upload AAB artifact
