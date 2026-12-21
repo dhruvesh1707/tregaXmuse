@@ -72,6 +72,8 @@
 		<string>Trega lets you choose photos from your library for your profile photo, order evidence, and support messages.</string>
 		<key>NSLocationWhenInUseUsageDescription</key>
 		<string>Trega uses your location only when you tap to share it: to set the exact pickup point for an item you are selling, to show your rough distance to a seller, and to check Express delivery eligibility. Buyers never see your exact location.</string>
+		<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+		<string>Trega uses your precise location only when you set your pickup point as a seller, so buyers see honest distance and the courier finds you. Your exact point is never shown to buyers.</string>
 		<key>NSMicrophoneUsageDescription</key>
 		<string>Trega uses the microphone only while you record a product video, so buyers can hear the item working.</string>
 		<key>ITSAppUsesNonExemptEncryption</key>
