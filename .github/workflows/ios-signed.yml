@@ -1,0 +1,229 @@
+# Builds a SIGNED Trega IPA on a GitHub-hosted Mac runner and uploads it
+# to TestFlight through App Store Connect.
+#
+# Signing route: App Store Connect API key with -allowProvisioningUpdates.
+# xcodebuild creates and downloads the distribution certificate and
+# provisioning profile automatically, so no certificate files live in the
+# repo or on any PC. The unsigned sideload workflow (ios-unsigned.yml)
+# stays untouched for device-test IPAs.
+#
+# Required GitHub secrets (Settings -> Secrets and variables -> Actions),
+# added by the repo owner only, never committed:
+#   ASC_KEY_ID        App Store Connect API key ID
+#   ASC_ISSUER_ID     App Store Connect API issuer ID
+#   ASC_KEY_P8_BASE64 the .p8 key file, base64 encoded
+#
+# The API key needs the Admin role so automatic provisioning can manage
+# certificates and profiles through the API.
+#
+# Usage: Actions tab -> "iOS signed TestFlight" -> Run workflow. The build
+# uploads to TestFlight; App Review submission stays a manual step in
+# App Store Connect after the TestFlight device pass.
+name: iOS signed TestFlight
+
+on:
+  workflow_dispatch: # manual trigger only, each run costs macOS minutes
+
+concurrency:
+  group: ios-signed-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TEAM_ID: 7M6JUVUM3J
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check App Store Connect secrets
+        # Fail in seconds with a clear message instead of deep inside
+        # xcodebuild when the secrets are not set yet.
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          missing=0
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64; do
+            if [ -z "${!name}" ]; then
+              echo "Missing GitHub secret: $name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Add the three App Store Connect secrets in repo Settings, then run again."
+            exit 1
+          fi
+          echo "All App Store Connect secrets present."
+
+      - name: Select newest Xcode
+        # The Firebase iOS SDK uses Swift 6 features (e.g. `sending`); the
+        # runner image's default Xcode can lag behind, so pin the newest
+        # installed Xcode explicitly.
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          # App Store Connect refuses uploads not built with Xcode 26
+          # or later (iOS 26 SDK). Fail loudly here instead of at
+          # upload time.
+          XCODE_MAJOR=$(xcodebuild -version | head -1 | sed -E 's/Xcode ([0-9]+).*/\1/')
+          if [ "$XCODE_MAJOR" -lt 26 ]; then
+            echo "Xcode $XCODE_MAJOR is too old for App Store uploads. Need Xcode 26 or later."
+            exit 1
+          fi
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Drop stale machine-generated iOS files
+        # Same guard as the unsigned workflow: these files are generated
+        # per machine and were once force-added with Windows paths.
+        # Delete them so `flutter pub get` regenerates them for this
+        # runner.
+        run: |
+          cd trega_app/ios
+          rm -f Flutter/Generated.xcconfig Flutter/flutter_export_environment.sh
+          rm -rf Flutter/ephemeral
+
+      - name: Install Dart dependencies
+        run: cd trega_app && flutter pub get
+
+      - name: Install CocoaPods dependencies
+        run: cd trega_app/ios && pod install --repo-update
+
+      - name: Install flutterfire CLI
+        # The Crashlytics dSYM upload build phase shells out to
+        # `flutterfire upload-crashlytics-symbols`. Without the CLI on
+        # PATH that phase fails and takes the whole archive down.
+        run: dart pub global activate flutterfire_cli
+
+      - name: Prepare App Store Connect API key
+        # Decode the key into runner-temp storage with owner-only
+        # permissions. The key never enters the repo or the artifacts.
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+          # altool looks for the key in ~/.appstoreconnect/private_keys
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          cp "$KEY_PATH" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+
+      - name: Generate Flutter iOS config
+        # Prepare the Xcode project only. --no-codesign skips Flutter's
+        # pre-build certificate check; the archive step below does the
+        # real signing with the API key.
+        run: cd trega_app && flutter build ios --release --config-only --no-codesign
+
+      - name: Archive with automatic signing
+        # -allowProvisioningUpdates plus API key authentication lets
+        # xcodebuild create and download the distribution certificate
+        # and provisioning profile on its own. DEVELOPMENT_TEAM is
+        # passed as a build setting so the committed project file
+        # stays machine independent.
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cd trega_app
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/ios/Runner.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            archive
+
+      - name: Export IPA for App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cd trega_app
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$PWD/build/ios/Runner.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$PWD/build/ios/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          ls -la "$PWD/build/ios/export"
+
+      - name: Verify production push entitlement
+        # The repo entitlements file says development (correct for
+        # sideload builds). Automatic signing against the distribution
+        # profile must substitute production in the exported IPA.
+        # Fail here if it did not, instead of shipping silent push.
+        run: |
+          cd trega_app
+          IPA=$(ls build/ios/export/*.ipa | head -1)
+          echo "Checking $IPA"
+          rm -rf "$RUNNER_TEMP/ipa-check"
+          mkdir -p "$RUNNER_TEMP/ipa-check"
+          unzip -q "$IPA" -d "$RUNNER_TEMP/ipa-check"
+          APP=$(ls -d "$RUNNER_TEMP/ipa-check/Payload/"*.app | head -1)
+          codesign -d --entitlements :- "$APP" > "$RUNNER_TEMP/entitlements.plist" 2>/dev/null
+          if grep -A1 "aps-environment" "$RUNNER_TEMP/entitlements.plist" | grep -q "production"; then
+            echo "aps-environment is production. Good."
+          else
+            echo "aps-environment is not production in the exported IPA:"
+            cat "$RUNNER_TEMP/entitlements.plist"
+            exit 1
+          fi
+
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cd trega_app
+          IPA=$(ls build/ios/export/*.ipa | head -1)
+          xcrun altool --upload-app \
+            -f "$IPA" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Trega-signed
+          path: trega_app/build/ios/export/*.ipa
+          retention-days: 7
