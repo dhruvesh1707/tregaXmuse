@@ -31,7 +31,8 @@ class SellerOnboardingChecklist extends ConsumerStatefulWidget {
 }
 
 class _SellerOnboardingChecklistState
-    extends ConsumerState<SellerOnboardingChecklist> {
+    extends ConsumerState<SellerOnboardingChecklist>
+    with AutomaticKeepAliveClientMixin {
   static const _dismissedKey = 'trega_seller_checklist_dismissed_v1';
   static const _offersSeenKey = 'trega_seller_offers_help_seen_v1';
 
@@ -39,9 +40,25 @@ class _SellerOnboardingChecklistState
   bool _dismissed = false;
   bool _offersSeen = false;
 
+  // Streams are created once, never in build. A fresh stream
+  // instance per rebuild resubscribes both builders, and a
+  // remount after scrolling starts from empty snapshots, which
+  // this card used to read as "no steps done" and flash the
+  // full card for a frame before real data hid it again. That
+  // one frame height change above the ratings section is the
+  // Profile scroll flicker.
+  late final Stream<List<SavedAddress>> _addressStream;
+  late final Stream<List<Listing>> _listingStream;
+
+  @override
+  bool get wantKeepAlive => true;
+
   @override
   void initState() {
     super.initState();
+    final service = ref.read(firestoreServiceProvider);
+    _addressStream = service.watchSavedAddresses(widget.uid);
+    _listingStream = service.watchSellerListings(widget.uid);
     _loadPrefs();
   }
 
@@ -88,18 +105,23 @@ class _SellerOnboardingChecklistState
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     if (!_loaded || _dismissed) return const SizedBox.shrink();
-    final service = ref.watch(firestoreServiceProvider);
     return StreamBuilder<List<SavedAddress>>(
-      stream: service.watchSavedAddresses(widget.uid),
+      stream: _addressStream,
       builder: (context, addressSnap) {
         return StreamBuilder<List<Listing>>(
-          stream: service.watchSellerListings(widget.uid),
+          stream: _listingStream,
           builder: (context, listingSnap) {
-            final hasAddress =
-                (addressSnap.data ?? const <SavedAddress>[]).isNotEmpty;
-            final hasListing =
-                (listingSnap.data ?? const <Listing>[]).isNotEmpty;
+            // The card renders only when real data says a step
+            // remains. A waiting or errored snapshot renders
+            // nothing, so a remount can never flash the card
+            // over settled content below it.
+            if (!addressSnap.hasData || !listingSnap.hasData) {
+              return const SizedBox.shrink();
+            }
+            final hasAddress = addressSnap.data!.isNotEmpty;
+            final hasListing = listingSnap.data!.isNotEmpty;
             final stepsDone =
                 (hasAddress ? 1 : 0) + (hasListing ? 1 : 0) + (_offersSeen ? 1 : 0);
             if (stepsDone == 3) return const SizedBox.shrink();

@@ -61,6 +61,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   // cycle, which reads as flicker from the ratings section.
   Stream<AppUser?>? _userStream;
   Stream<KycVerification>? _kycStream;
+  Stream<List<SupportTicket>>? _ticketsStream;
   String? _streamsUid;
   int _streamsNonce = -1;
 
@@ -70,6 +71,15 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     _streamsNonce = _streamNonce;
     _userStream = service.watchUser(uid);
     _kycStream = service.watchKyc(uid);
+    _ticketsStream = service.watchMySupportTickets(uid);
+  }
+
+  Stream<List<SupportTicket>> _ticketsStreamFor(
+    String uid,
+    FirestoreService service,
+  ) {
+    _ensureStreams(uid, service);
+    return _ticketsStream!;
   }
 
   Stream<AppUser?> _userStreamFor(String uid, FirestoreService service) {
@@ -366,7 +376,8 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         // count. The stream is the same one the
                         // tickets list reads.
                         StreamBuilder<List<SupportTicket>>(
-                          stream: service.watchMySupportTickets(uid),
+                          key: ValueKey('tickets-$_streamNonce'),
+                          stream: _ticketsStreamFor(uid, service),
                           builder: (context, ticketSnap) {
                             final unread = (ticketSnap.data ??
                                     const <SupportTicket>[])

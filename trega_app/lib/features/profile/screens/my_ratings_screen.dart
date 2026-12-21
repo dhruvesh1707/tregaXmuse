@@ -68,8 +68,14 @@ class ReceivedRatingsList extends ConsumerStatefulWidget {
       _ReceivedRatingsListState();
 }
 
-class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList> {
+class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList>
+    with AutomaticKeepAliveClientMixin {
   int _streamNonce = 0;
+
+  // Kept alive in the profile list so scrolling away and back
+  // never remounts the list into its waiting skeleton.
+  @override
+  bool get wantKeepAlive => true;
 
   // The stream is created once per uid and retry nonce, never in
   // build. A fresh stream instance on every parent rebuild makes
@@ -101,6 +107,7 @@ class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     // AnimatedSize smooths the one legitimate height change (first
     // load: skeleton to content) so the sections below glide
     // instead of jumping.
