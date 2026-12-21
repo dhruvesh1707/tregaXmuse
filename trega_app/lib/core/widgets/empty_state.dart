@@ -25,7 +25,12 @@ class EmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Keyed so the play-once registry matches across remounts:
+    // an unkeyed FadeSlideIn replays its fade and rise every
+    // time a loading swap remounts the empty state, which reads
+    // as flicker in sections that swap skeleton and content.
     return FadeSlideIn(
+      key: ValueKey('empty-state-$title'),
       child: Center(
         child: Padding(
           padding: const EdgeInsets.all(32),

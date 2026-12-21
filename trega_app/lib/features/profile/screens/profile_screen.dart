@@ -8,6 +8,7 @@ import 'package:image_picker/image_picker.dart';
 import '../../../core/widgets/trega_scaffold.dart';
 import '../../../core/widgets/trega_app_bar.dart';
 import '../../../core/firebase/firebase_providers.dart';
+import '../../../core/firebase/firestore_service.dart';
 import '../../../core/models/kyc_verification.dart';
 import '../../../core/models/user.dart';
 import '../../../core/theme/app_colors.dart';
@@ -52,6 +53,38 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   /// Bumped on retry so the profile streams resubscribe.
   int _streamNonce = 0;
 
+  // Profile streams are created once per uid and retry nonce,
+  // never in build. watchUser and watchKyc return a fresh
+  // snapshots stream per call; handing StreamBuilder a new
+  // instance on every rebuild resubscribes the whole profile,
+  // and the ratings preview below flashes its skeleton on each
+  // cycle, which reads as flicker from the ratings section.
+  Stream<AppUser?>? _userStream;
+  Stream<KycVerification>? _kycStream;
+  String? _streamsUid;
+  int _streamsNonce = -1;
+
+  void _ensureStreams(String uid, FirestoreService service) {
+    if (_streamsUid == uid && _streamsNonce == _streamNonce) return;
+    _streamsUid = uid;
+    _streamsNonce = _streamNonce;
+    _userStream = service.watchUser(uid);
+    _kycStream = service.watchKyc(uid);
+  }
+
+  Stream<AppUser?> _userStreamFor(String uid, FirestoreService service) {
+    _ensureStreams(uid, service);
+    return _userStream!;
+  }
+
+  Stream<KycVerification> _kycStreamFor(
+    String uid,
+    FirestoreService service,
+  ) {
+    _ensureStreams(uid, service);
+    return _kycStream!;
+  }
+
   Future<void> _logout(BuildContext context, WidgetRef ref) async {
     await ref.read(authServiceProvider).signOut();
     if (context.mounted) {
@@ -93,7 +126,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             )
           : StreamBuilder<AppUser?>(
               key: ValueKey('user-$_streamNonce'),
-              stream: service.watchUser(uid),
+              stream: _userStreamFor(uid, service),
               builder: (context, userSnap) {
                 if (userSnap.hasError && userSnap.data == null) {
                   return errorStateFor(
@@ -111,7 +144,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         user == null;
                 return StreamBuilder<KycVerification>(
                   key: ValueKey('kyc-$_streamNonce'),
-                  stream: service.watchKyc(uid),
+                  stream: _kycStreamFor(uid, service),
                   builder: (context, kycSnap) {
                     final kyc = kycSnap.data;
                     final verified =

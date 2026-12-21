@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/firebase/firebase_providers.dart';
 import '../../../core/models/rating.dart';
+import '../../../core/models/user.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_shadows.dart';
 import '../../../core/utils/format.dart';
@@ -32,8 +33,11 @@ Stream<List<UserRating>> watchReceivedRatings(
   WidgetRef ref,
   String uid,
 ) {
+  // read, not watch: callers create this stream outside build
+  // (initState, retry), and firestoreProvider is a stable
+  // singleton, so no rebuild dependency is needed.
   return ref
-      .watch(firestoreProvider)
+      .read(firestoreProvider)
       .collection('ratings')
       .where('rateeUid', isEqualTo: uid)
       .where('hidden', isEqualTo: false)
@@ -67,20 +71,60 @@ class ReceivedRatingsList extends ConsumerStatefulWidget {
 class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList> {
   int _streamNonce = 0;
 
+  // The stream is created once per uid and retry nonce, never in
+  // build. A fresh stream instance on every parent rebuild makes
+  // StreamBuilder resubscribe, flip to waiting, and flash the
+  // skeleton over settled content, which reads as flicker in the
+  // ratings section whenever anything above it rebuilds.
+  late Stream<List<UserRating>> _ratingsStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _ratingsStream = watchReceivedRatings(ref, widget.uid);
+  }
+
+  @override
+  void didUpdateWidget(ReceivedRatingsList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.uid != widget.uid) {
+      _ratingsStream = watchReceivedRatings(ref, widget.uid);
+    }
+  }
+
+  void _retry() {
+    setState(() {
+      _streamNonce++;
+      _ratingsStream = watchReceivedRatings(ref, widget.uid);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<List<UserRating>>(
+    // AnimatedSize smooths the one legitimate height change (first
+    // load: skeleton to content) so the sections below glide
+    // instead of jumping.
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: StreamBuilder<List<UserRating>>(
       key: ValueKey(_streamNonce),
-      stream: watchReceivedRatings(ref, widget.uid),
+      stream: _ratingsStream,
       builder: (context, snap) {
-        if (snap.connectionState == ConnectionState.waiting) {
+        // Skeleton only before the first data lands. A waiting
+        // snapshot that still carries data (resubscribe, metadata
+        // tick) keeps rendering the settled list instead of
+        // swapping heights under the user's finger.
+        if (snap.connectionState == ConnectionState.waiting &&
+            !snap.hasData) {
           return const RowSkeleton();
         }
-        if (snap.hasError) {
+        if (snap.hasError && !snap.hasData) {
           return errorStateFor(
             snap.error!,
             title: 'Couldn\'t load ratings',
-            onRetry: () => setState(() => _streamNonce++),
+            onRetry: _retry,
           );
         }
         final all = snap.data ?? const <UserRating>[];
@@ -105,6 +149,7 @@ class _ReceivedRatingsListState extends ConsumerState<ReceivedRatingsList> {
           ],
         );
       },
+      ),
     );
   }
 }
@@ -171,22 +216,59 @@ class _RatingTile extends ConsumerWidget {
 
 /// Listing title and thumbnail for a rating row. A missing listing
 /// (deleted after the sale) simply omits the line.
-class _RatingListingLine extends ConsumerWidget {
+class _RatingListingLine extends ConsumerStatefulWidget {
   final String listingId;
 
   const _RatingListingLine({required this.listingId});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_RatingListingLine> createState() =>
+      _RatingListingLineState();
+}
+
+class _RatingListingLineState extends ConsumerState<_RatingListingLine> {
+  // The fetch future is created once per listing id, never in
+  // build. A future created in build refires on every rebuild,
+  // and the waiting snapshot collapses the line to zero height
+  // before the data returns, so the tile flickers and shifts.
+  late Future<Map<String, dynamic>?> _listingFuture;
+
+  Future<Map<String, dynamic>?> _fetch() {
+    return ref
+        .read(firestoreProvider)
+        .collection('listings')
+        .doc(widget.listingId)
+        .get()
+        .then((doc) => doc.data())
+        .catchError((_) => null);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _listingFuture = _fetch();
+  }
+
+  @override
+  void didUpdateWidget(_RatingListingLine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.listingId != widget.listingId) {
+      _listingFuture = _fetch();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return FutureBuilder<Map<String, dynamic>?>(
-      future: ref
-          .watch(firestoreProvider)
-          .collection('listings')
-          .doc(listingId)
-          .get()
-          .then((doc) => doc.data())
-          .catchError((_) => null),
+      future: _listingFuture,
       builder: (context, snap) {
+        // Reserve the line height while the first fetch runs so
+        // the tile does not grow under the scroll. A listing
+        // that is truly gone still omits the line after load.
+        if (snap.connectionState == ConnectionState.waiting &&
+            !snap.hasData) {
+          return const SizedBox(height: 36);
+        }
         final data = snap.data;
         if (data == null) return const SizedBox.shrink();
         final title = (data['title'] as String?)?.trim() ?? '';
@@ -252,15 +334,39 @@ class MyRatingsScreen extends ConsumerWidget {
 
 /// Average, count and completed sales from the user doc aggregates
 /// (server-written by the rating and settlement paths).
-class _RatingsSummary extends ConsumerWidget {
+class _RatingsSummary extends ConsumerStatefulWidget {
   final String uid;
 
   const _RatingsSummary({required this.uid});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return StreamBuilder(
-      stream: ref.watch(firestoreServiceProvider).watchUser(uid),
+  ConsumerState<_RatingsSummary> createState() => _RatingsSummaryState();
+}
+
+class _RatingsSummaryState extends ConsumerState<_RatingsSummary> {
+  // One stream per uid, created outside build so rebuilds do not
+  // resubscribe and re-render the summary from a waiting snapshot.
+  late Stream<AppUser?> _userStream;
+
+  @override
+  void initState() {
+    super.initState();
+    _userStream = ref.read(firestoreServiceProvider).watchUser(widget.uid);
+  }
+
+  @override
+  void didUpdateWidget(_RatingsSummary oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.uid != widget.uid) {
+      _userStream =
+          ref.read(firestoreServiceProvider).watchUser(widget.uid);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<AppUser?>(
+      stream: _userStream,
       builder: (context, snap) {
         final user = snap.data;
         final textTheme = Theme.of(context).textTheme;
