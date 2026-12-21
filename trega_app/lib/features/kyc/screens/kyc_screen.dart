@@ -167,6 +167,7 @@ class _KycScreenState extends ConsumerState<KycScreen> {
 
   Widget _buildForm(BuildContext context) {
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: EdgeInsets.zero,
       children: [
         Container(

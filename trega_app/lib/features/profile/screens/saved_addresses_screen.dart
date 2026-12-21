@@ -39,6 +39,7 @@ class SavedAddressesScreen extends ConsumerWidget {
         builder: (ctx, setDialogState) => GlassDialog(
           title: const Text('Add pickup address'),
           content: SingleChildScrollView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [

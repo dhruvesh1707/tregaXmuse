@@ -49,6 +49,7 @@ class PhoneAuthScreen extends ConsumerStatefulWidget {
 class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
     with SingleTickerProviderStateMixin {
   final _phoneController = TextEditingController();
+  final _phoneFocusNode = FocusNode();
   final _countryCodeController = TextEditingController(text: '+91');
   final _otpController = TextEditingController();
 
@@ -76,6 +77,7 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
   void dispose() {
     _shakeController.dispose();
     _phoneController.dispose();
+    _phoneFocusNode.dispose();
     _countryCodeController.dispose();
     _otpController.dispose();
     super.dispose();
@@ -412,9 +414,24 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                   ),
                 ),
                 Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
+                  // Scrollable so Resend OTP and Change number
+                  // stay reachable with the keyboard open, and
+                  // dragging dismisses the keyboard (iOS norm).
+                  // The min-height constraint keeps the terms
+                  // line at the bottom on tall screens.
+                  child: LayoutBuilder(
+                    builder: (context, constraints) =>
+                        SingleChildScrollView(
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          minHeight: constraints.maxHeight,
+                        ),
+                        child: IntrinsicHeight(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Image.asset('assets/logo/trega_logo.png', width: 120),
@@ -454,6 +471,7 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                                     Expanded(
                                       child: TextField(
                                         controller: _phoneController,
+                                        focusNode: _phoneFocusNode,
                                         keyboardType: TextInputType.phone,
                                         inputFormatters: [
                                           FilteringTextInputFormatter
@@ -503,10 +521,17 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                                           _pinTheme(pinActiveBorder),
                                       submittedPinTheme:
                                           _pinTheme(pinActiveBorder),
-                                      errorPinTheme:
-                                          _pinTheme(AppColors.error),
+                                      // Red only after a real wrong
+                                      // code: the error theme is gated
+                                      // on _otpError so first render
+                                      // stays neutral.
+                                      errorPinTheme: _pinTheme(
+                                          _otpError
+                                              ? AppColors.error
+                                              : pinBorder),
+                                      forceErrorState: _otpError,
                                       pinputAutovalidateMode:
-                                          PinputAutovalidateMode.onSubmit,
+                                          PinputAutovalidateMode.disabled,
                                       onChanged: (_) {
                                         // A fresh edit clears a previous "wrong code" error.
                                         if (_error != null || _otpError) {
@@ -594,9 +619,19 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                                                 _error = null;
                                                 _otpError = false;
                                               });
+                                              // Number stays prefilled
+                                              // in the fields; put the
+                                              // cursor back in it.
+                                              WidgetsBinding.instance
+                                                  .addPostFrameCallback(
+                                                      (_) {
+                                                if (mounted) {
+                                                  _phoneFocusNode
+                                                      .requestFocus();
+                                                }
+                                              });
                                             },
-                                      child: const Text(
-                                          'Change mobile number'),
+                                      child: const Text('Change number'),
                                     ),
                                   ],
                                 ),
@@ -657,9 +692,13 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen>
                             ),
                           ],
                         ),
-                      ],
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
+                ),
                 ),
               ],
             ),

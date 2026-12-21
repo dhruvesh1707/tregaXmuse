@@ -1,4 +1,6 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'core/navigation/deep_link.dart';
@@ -28,7 +30,6 @@ import 'features/profile/screens/settings_screen.dart';
 import 'features/search/screens/category_screen.dart';
 import 'features/search/screens/search_screen.dart';
 import 'features/sell/screens/sell_flow_screen.dart';
-import 'package:page_transition/page_transition.dart';
 
 import 'features/wishlist/screens/wishlist_screen.dart';
 
@@ -49,6 +50,15 @@ class TregaApp extends StatelessWidget {
       navigatorKey: tregaNavigatorKey,
       initialRoute: SplashScreen.routeName,
       onGenerateRoute: _onGenerateRoute,
+      // iOS keyboard norm: tapping outside a field dismisses
+      // the keyboard. The translucent detector only wins the
+      // tap when no child control claimed it, so buttons and
+      // fields keep their own taps.
+      builder: (context, child) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+        child: child,
+      ),
     );
   }
 
@@ -88,13 +98,12 @@ class TregaApp extends StatelessWidget {
         // Modal-style flow: slides up like a sheet, slides back down on
         // pop. The multi-step sell flow feels like a focused task, not
         // just another page.
-        return PageTransition(
-          type: PageTransitionType.bottomToTop,
+        // Native modal presentation: slides up on iOS like a
+        // sheet task, keeps the fade-rise language on Android.
+        return _TregaPageRoute(
+          builder: (_) => const SellFlowScreen(),
           settings: settings,
-          duration: const Duration(milliseconds: 380),
-          reverseDuration: const Duration(milliseconds: 280),
-          curve: Curves.easeOutCubic,
-          child: const SellFlowScreen(),
+          fullscreenDialog: true,
         );
       case BidsOffersScreen.routeName:
         final bidsArgs = settings.arguments as BidsOffersArgs?;
@@ -103,13 +112,11 @@ class TregaApp extends StatelessWidget {
             );
       case CheckoutScreen.routeName:
         final checkoutArgs = settings.arguments as CheckoutArgs?;
-        return PageTransition(
-          type: PageTransitionType.bottomToTop,
+        return _TregaPageRoute(
+          builder: (_) =>
+              CheckoutScreen(bidId: checkoutArgs?.bidId ?? ''),
           settings: settings,
-          duration: const Duration(milliseconds: 380),
-          reverseDuration: const Duration(milliseconds: 280),
-          curve: Curves.easeOutCubic,
-          child: CheckoutScreen(bidId: checkoutArgs?.bidId ?? ''),
+          fullscreenDialog: true,
         );
       case OrdersScreen.routeName:
         builder = (_) => const OrdersScreen();
@@ -154,18 +161,19 @@ class TregaApp extends StatelessWidget {
 }
 
 /// Trega's route: a [CupertinoPageRoute] so the native iOS edge-swipe-back
-/// gesture works everywhere, with [buildTransitions] overridden for our
-/// transition language (a quick fade with a gentle 5% rise) instead of the
-/// default iOS slide.
-///
-/// One consistent transition language across the whole app feels more
-/// premium than per-screen effects, and it composes cleanly with the
-/// product-image Hero flights on the listing detail route. On Android the
-/// swipe gesture is a no-op; the system back button still pops.
+/// gesture works everywhere. On iOS the transition is the stock
+/// [CupertinoPageTransition], because the interactive pop gesture only
+/// tracks the finger correctly with the platform transition; a custom
+/// fade would fight it. On Android the transition keeps our language
+/// (a quick fade with a gentle 5% rise), where the swipe gesture is a
+/// no-op and the system back button pops. Modal tasks (sell flow,
+/// checkout) pass [fullscreenDialog] for the native iOS sheet-style
+/// presentation.
 class _TregaPageRoute<T> extends CupertinoPageRoute<T> {
   _TregaPageRoute({
     required super.builder,
     required super.settings,
+    super.fullscreenDialog,
   });
 
   @override
@@ -182,6 +190,14 @@ class _TregaPageRoute<T> extends CupertinoPageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return CupertinoPageTransition(
+        primaryRouteAnimation: animation,
+        secondaryRouteAnimation: secondaryAnimation,
+        linearTransition: false,
+        child: child,
+      );
+    }
     final curved = CurvedAnimation(
       parent: animation,
       curve: Curves.easeOutCubic,

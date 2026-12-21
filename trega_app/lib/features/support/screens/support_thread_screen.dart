@@ -309,6 +309,7 @@ class _SupportThreadScreenState extends ConsumerState<SupportThreadScreen> {
                 );
               }
               return ListView.builder(
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                 controller: _scrollController,
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
                 itemCount: messages.length,

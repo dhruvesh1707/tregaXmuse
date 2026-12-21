@@ -311,6 +311,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                                 return false;
                               },
                               child: GridView.builder(
+                              keyboardDismissBehavior:
+                                  ScrollViewKeyboardDismissBehavior.onDrag,
                               padding: const EdgeInsets.all(16),
                               gridDelegate:
                                   SliverGridDelegateWithFixedCrossAxisCount(

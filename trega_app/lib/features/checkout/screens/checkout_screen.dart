@@ -400,6 +400,7 @@ class _CheckoutScreenState extends ConsumerState<CheckoutScreen> {
       builder: (context, listingSnap) {
         final listing = listingSnap.data;
         return ListView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 140),
           children: [
             // ── Order summary ──────────────────────────────────────

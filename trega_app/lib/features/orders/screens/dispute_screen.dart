@@ -181,6 +181,7 @@ class _DisputeSkeleton extends StatelessWidget {
         ),
         Expanded(
           child: ListView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.all(16),
             children: const [
               ShimmerBox(width: double.infinity, height: 90),
@@ -398,6 +399,8 @@ class _DisputeFormState extends ConsumerState<_DisputeForm> {
           ),
           Expanded(
             child: ListView(
+              keyboardDismissBehavior:
+                  ScrollViewKeyboardDismissBehavior.onDrag,
               padding: const EdgeInsets.all(16),
               children: [
           Container(
