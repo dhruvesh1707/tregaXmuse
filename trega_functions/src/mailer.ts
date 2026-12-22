@@ -529,10 +529,10 @@ async function postToZeptoMail(
   token: string,
   payload: Record<string, unknown>
 ): Promise<ZeptoResponse> {
-  const res = await fetch("https://api.zeptomail.in/v1.1/email", {
+  const res = await fetch("https://cpaas.zoho.in/v1.1/email", {
     method: "POST",
     headers: {
-      Authorization: `Zoho-enczapikey ${token}`,
+      Authorization: `Zoho-enczapikey ${token.trim().replace(/^Zoho-enczapikey\s+/i, "")}`,
       "Content-Type": "application/json",
       Accept: "application/json",
     },
