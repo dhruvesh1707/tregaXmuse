@@ -33,6 +33,7 @@ import {
 import { matchSavedSearchesForListing } from "./alerts";
 import { countCompletedOrderTx } from "./ratings";
 import { appendStatusHistory } from "./orderHistory";
+import { queueMail } from "./mailer";
 
 export type ListingStatus = "draft" | "pending" | "live" | "sold" | "archived" | "rejected";
 export type BidStatus = "open" | "accepted" | "rejected" | "expired" | "countered";
@@ -722,6 +723,62 @@ export async function expireAcceptancesHandler(): Promise<{
     expired++;
   }
 
+  // Offer expiry reminder: accepted, unpaid, payment deadline
+  // inside the next 6 hours. The deterministic mail key makes
+  // repeat hourly runs a no-op, so no sent marker is needed on
+  // the bid or order. Same batch as the expiry writes above.
+  if (writes < 430) {
+    const nowMs = Date.now();
+    const reminderHorizonMs = nowMs + 6 * 60 * 60 * 1000;
+    for (const doc of snap.docs) {
+      if (writes >= 430) break;
+      const b = doc.data();
+      const acceptedMs =
+        (b.acceptedAt as admin.firestore.Timestamp | undefined)
+          ?.toMillis?.() ?? 0;
+      if (acceptedMs === 0) continue;
+      const approxDeadlineMs = acceptedMs + 24 * 60 * 60 * 1000;
+      if (approxDeadlineMs <= nowMs || approxDeadlineMs > reminderHorizonMs) {
+        continue;
+      }
+      const ordersSnap = await db
+        .collection("orders")
+        .where("bidId", "==", doc.id)
+        .limit(10)
+        .get();
+      for (const o of ordersSnap.docs) {
+        const od = o.data();
+        if (od.status !== "placed") continue;
+        if (!UNPAID_PAYMENT_STATUSES.includes(od.paymentStatus as string)) {
+          continue;
+        }
+        const deadlineMs =
+          (od.paymentDeadline as admin.firestore.Timestamp | undefined)
+            ?.toMillis?.() ?? approxDeadlineMs;
+        if (deadlineMs <= nowMs || deadlineMs > reminderHorizonMs) continue;
+        const queued = await queueMail(db, batch, {
+          key: `offer_expiry_reminder:${o.id}:buyer`,
+          toUid: b.buyerId as string,
+          template: "offer_expiry_reminder",
+          orderId: o.id,
+          variables: {
+            itemTitle:
+              (od.listingTitle as string | undefined) ?? "the item",
+            itemPhotoUrl:
+              typeof od.listingPhotoUrl === "string"
+                ? od.listingPhotoUrl
+                : undefined,
+            amount: typeof od.amount === "number" ? od.amount : undefined,
+            paymentDeadline: deadlineMs,
+            orderId: o.id,
+          },
+        });
+        if (queued) writes++;
+        break;
+      }
+    }
+  }
+
   // Orphan sweep: unpaid `placed` orders older than the payment
   // window whose bid is gone or no longer accepted. Single-field
   // query, everything else filtered in code.
@@ -976,9 +1033,14 @@ export async function acceptBidHandler(
   let winnerAmount = 0;
   let listingTitle = "the item";
   let acceptedListingId = "";
+  let acceptedOrderId = "";
+  let acceptedSellerCity = "";
+  let acceptedPhotoUrl = "";
+  let paymentDeadlineMs = 0;
   const losers: Array<{ bidId: string; buyerId: string; amount: number }> = [];
 
   await db.runTransaction(async (tx) => {
+    losers.length = 0;
     const bidRef = db.collection("bids").doc(bidId);
     const bidSnap = await tx.get(bidRef);
     const bid = bidSnap.data();
@@ -1036,7 +1098,9 @@ export async function acceptBidHandler(
     const listingPhotos = Array.isArray(listing.photos) ? listing.photos : [];
     const listingPhotoUrl =
       typeof listingPhotos[0] === "string" ? listingPhotos[0] : undefined;
-    tx.set(db.collection("orders").doc(), {
+    const orderRef = db.collection("orders").doc();
+    paymentDeadlineMs = Date.now() + 24 * 60 * 60 * 1000;
+    tx.set(orderRef, {
       listingId: bid.listingId as string,
       listingTitle: (listing.title as string | undefined) ?? "",
       ...(listingPhotoUrl ? { listingPhotoUrl } : {}),
@@ -1048,9 +1112,8 @@ export async function acceptBidHandler(
       paymentStatus: "PENDING",
       status: "placed",
       acceptedAt: admin.firestore.FieldValue.serverTimestamp(),
-      paymentDeadline: admin.firestore.Timestamp.fromMillis(
-        Date.now() + 24 * 60 * 60 * 1000
-      ),
+      paymentDeadline:
+        admin.firestore.Timestamp.fromMillis(paymentDeadlineMs),
       statusHistory: [
         {
           status: "placed",
@@ -1080,14 +1143,35 @@ export async function acceptBidHandler(
     winnerAmount = bid.amount as number;
     listingTitle = (listing.title as string | undefined) ?? listingTitle;
     acceptedListingId = bid.listingId as string;
+    acceptedOrderId = orderRef.id;
+    acceptedSellerCity =
+      typeof listing.city === "string" ? listing.city : "";
+    acceptedPhotoUrl = listingPhotoUrl ?? "";
   });
 
   const batch = db.batch();
   queueNotification(batch, winnerId, {
     type: NotificationType.bidAccepted,
-    data: { listingId: acceptedListingId, bidId },
+    data: { listingId: acceptedListingId, bidId, orderId: acceptedOrderId },
     title: "Your offer was accepted!",
     body: `The seller accepted your ${formatINR(winnerAmount)} offer on “${listingTitle}”. Pay within 24 hours to complete your purchase, or the offer expires.`,
+  });
+  // Offer accepted mail to the buyer, queued in the same batch as
+  // the notifications. queueMail never throws and skips silently
+  // when the buyer has no email on file.
+  await queueMail(db, batch, {
+    key: `offer_accepted:${acceptedOrderId}:buyer`,
+    toUid: winnerId,
+    template: "offer_accepted",
+    orderId: acceptedOrderId,
+    variables: {
+      itemTitle: listingTitle,
+      itemPhotoUrl: acceptedPhotoUrl || undefined,
+      amount: winnerAmount,
+      sellerCity: acceptedSellerCity || undefined,
+      paymentDeadline: paymentDeadlineMs,
+      orderId: acceptedOrderId,
+    },
   });
   for (const loser of losers) {
     queueNotification(batch, loser.buyerId, {

@@ -11,6 +11,7 @@ by design, negotiation happens through structured bids/offers.
 |---|---|---|
 | phone | string | E.164, from Firebase phone auth (new accounts store the full `+91...` or other-country form; older Indian accounts may hold bare 10 digits, which the server normalizes to the same E.164 identity, see `normalizePhone` in `safety.ts`) |
 | name | string | display name |
+| email | string? | optional, collected at profile setup (skippable there) and editable later in Profile, Settings, Edit profile; stored trimmed and lowercased; absent, null or empty string all mean no email on file. Used only for transactional mail (order updates and receipts) sent from `orders@trega.in`; never required to buy or sell. Client-writable through the user update allow-list in `firestore.rules` |
 | avatarUrl | string? | Storage URL |
 | role | string | `buyer` \| `seller` \| `admin` |
 | verifiedSeller | boolean | admin-verified seller badge (set by `setUserKycStatus`) |
@@ -664,9 +665,9 @@ the owner with type `support_reply` and `data.ticketId`.
 ### `adminAlerts/{alertId}`
 
 Operational alerts from the hourly `opsAlertSweep` (commit 2).
-There is no mail path in Cloud Functions (no nodemailer,
-mailgun, sendgrid or Trigger Email extension), so alerts surface
-in the admin panel only. Admin read, callable-only writes
+Ops alerts have no mail path of their own, so they surface in the
+admin panel only; user transactional mail is the separate
+`mailOutbox` path below. Admin read, callable-only writes
 (`ackAdminAlert`).
 
 | Field | Type | Notes |
@@ -982,6 +983,46 @@ One doc per send, this is the admin panel's campaign history. Campaign
 pushes are promotional: only users whose unified notification
 permission covers offers receive them (see `pushMarketing` above);
 an explicit off in Settings always excludes.
+
+### `mailOutbox/{id}` (transactional mail queue, server-only)
+
+Queued transactional mail to users (order updates and receipts),
+sent from `orders@trega.in` to the recipient's `users/{uid}.email`.
+Users with no email on file (absent, null or empty) are skipped, mail
+never blocks the order flow, and push plus the in-app inbox stay the
+primary channels. Written and drained only by Cloud Functions;
+`firestore.rules` denies all client reads and writes, since queued
+mail carries recipient addresses and order details.
+
+| Field | Type | Notes |
+|---|---|---|
+| toUid | string | recipient user |
+| toEmail | string | recipient address, copied from `users/{uid}.email` at queue time |
+| toName | string | recipient display name snapshot, may be empty |
+| template | string | mail template key, e.g. `offer_accepted`, `order_confirmed`, `pack_order`, `delivered`, `payout_sent` |
+| orderId | string | the order the mail is about; doc ID is `${template}:${orderId}:${side}` |
+| variables | map | template variable snapshot at queue time |
+| status | string | `queued` \| `sending` \| `sent` \| `failed` \| `duplicate` |
+| attempts | number | send attempts so far |
+| providerMessageId | string? | ZeptoMail message id when returned |
+| lastError | string? | last send error when a send fails, e.g. `missing_token` |
+| createdAt / sentAt | timestamp / timestamp? | queued time, and sent time once delivered to the provider |
+
+### `mailSent/{dedupeKey}` (sent-mail dedupe, server-only)
+
+One record per transactional mail actually sent. The doc ID is the
+dedupe key for the event (one mail per order event per recipient),
+written in the same step that sends, so retries and racing triggers
+check here first and never mail the same event twice. Functions
+only; `firestore.rules` denies all client reads and writes.
+
+| Field | Type | Notes |
+|---|---|---|
+| uid | string | recipient user |
+| to | string | address the mail was sent to |
+| type | string | same mail kind as `mailOutbox.type` |
+| refId | string? | the order (or other record) the mail was about |
+| sentAt | timestamp | |
 
 ### `reviews/{id}`
 | Field | Type | Notes |

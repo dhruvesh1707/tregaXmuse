@@ -84,6 +84,13 @@ import {
   SHIPROCKET_BASE,
 } from "./config";
 import { queueNotification, NotificationType } from "./notify";
+import {
+  prepareMailSafe,
+  queueMail,
+  queuePreparedMail,
+  type MailTemplate,
+  type PreparedMail,
+} from "./mailer";
 import { queueOrderStatusDelta } from "./metrics";
 import {
   appendStatusHistory,
@@ -847,6 +854,40 @@ async function runShipmentSteps(orderId: string): Promise<void> {
     body: `Keep "${title}" packed and ready. AWB ${awbCode}.`,
     data: { orderId },
   });
+  // Pickup scheduled mail to both sides, same batch as the
+  // booking commit. queueMail never throws and skips a side
+  // with no email on file.
+  const pickupMailVariables = {
+    itemTitle: title,
+    itemPhotoUrl:
+      typeof order.listingPhotoUrl === "string"
+        ? order.listingPhotoUrl
+        : undefined,
+    amount,
+    sellerCity:
+      typeof listing?.city === "string" && listing.city
+        ? (listing.city as string)
+        : undefined,
+    courierName: courierName || undefined,
+    awbCode: awbCode || undefined,
+    pickupDate: pickupDate || undefined,
+    etd: etd || undefined,
+    orderId,
+  };
+  await queueMail(db, batch, {
+    key: `pickup_scheduled:${orderId}:buyer`,
+    toUid: buyerId,
+    template: "pickup_scheduled_buyer",
+    orderId,
+    variables: pickupMailVariables,
+  });
+  await queueMail(db, batch, {
+    key: `pickup_scheduled:${orderId}:seller`,
+    toUid: sellerId,
+    template: "pickup_scheduled_seller",
+    orderId,
+    variables: pickupMailVariables,
+  });
   await batch.commit();
   logger.info("Shiprocket shipment created", {
     orderId,
@@ -1040,6 +1081,28 @@ export async function onOrderPaidHandler(
           ? `Payment received for ${itemRef}. Add the packed weight and box size so the team can book the quick delivery.`
           : `Payment received for ${itemRef}. Add the packed weight and box size so the courier can be booked. If you do not add them within 12 hours, the order ships with standard parcel sizes.`,
         data: { orderId },
+      });
+      // Pack order mail to the seller, beside the parcel ask.
+      // queueMail never throws and skips when no email is on file.
+      const fees = after.fees as { sellerPayout?: number } | undefined;
+      await queueMail(db, batch, {
+        key: `pack_order:${orderId}:seller`,
+        toUid: sellerId,
+        template: "pack_order",
+        orderId,
+        variables: {
+          itemTitle: listingTitle ?? "your item",
+          itemPhotoUrl:
+            typeof after.listingPhotoUrl === "string"
+              ? after.listingPhotoUrl
+              : undefined,
+          amount: typeof after.amount === "number" ? after.amount : undefined,
+          sellerPayout:
+            typeof fees?.sellerPayout === "number"
+              ? fees.sellerPayout
+              : undefined,
+          orderId,
+        },
       });
     }
     await batch.commit();
@@ -1513,9 +1576,13 @@ export async function handleShiprocketWebhook(
   const orderId = String(payload.order_id ?? "");
   const db = admin.firestore();
   let ref: admin.firestore.DocumentReference | null = null;
+  let preData: Record<string, unknown> | undefined;
   if (orderId) {
     const snap = await db.collection("orders").doc(orderId).get();
-    if (snap.exists) ref = snap.ref;
+    if (snap.exists) {
+      ref = snap.ref;
+      preData = snap.data() as Record<string, unknown>;
+    }
   }
   if (!ref && awb) {
     const q = await db
@@ -1523,7 +1590,10 @@ export async function handleShiprocketWebhook(
       .where("awbCode", "==", awb)
       .limit(1)
       .get();
-    if (!q.empty) ref = q.docs[0].ref;
+    if (!q.empty) {
+      ref = q.docs[0].ref;
+      preData = q.docs[0].data() as Record<string, unknown>;
+    }
   }
   if (!ref) {
     logger.warn("Shiprocket webhook for unknown order", { orderId, awb });
@@ -1539,6 +1609,132 @@ export async function handleShiprocketWebhook(
     : String(payload.current_status ?? "");
   const etd = String(payload.etd ?? "");
   const courierName = String(payload.courier_name ?? "");
+
+  // Shipping mail, prepared before the transaction (email lookup
+  // is a read) and queued inside it only when the forward status
+  // move actually lands. The pre-read forward check keeps a late
+  // or repeated scan from preparing mail for a move that will
+  // not happen; deterministic keys collapse any race that slips
+  // through. prepareMailSafe never throws.
+  const preparedMails: PreparedMail[] = [];
+  const mailSides: Record<
+    string,
+    Array<{ side: string; template: MailTemplate; uid: string }>
+  > = {
+    pickup_scheduled: [
+      {
+        side: "buyer",
+        template: "pickup_scheduled_buyer",
+        uid: String(preData?.buyerId ?? ""),
+      },
+      {
+        side: "seller",
+        template: "pickup_scheduled_seller",
+        uid: String(preData?.sellerId ?? ""),
+      },
+    ],
+    picked_up: [
+      {
+        side: "buyer",
+        template: "picked_up_buyer",
+        uid: String(preData?.buyerId ?? ""),
+      },
+      {
+        side: "seller",
+        template: "picked_up_seller",
+        uid: String(preData?.sellerId ?? ""),
+      },
+    ],
+    in_transit: [
+      {
+        side: "buyer",
+        template: "in_transit_buyer",
+        uid: String(preData?.buyerId ?? ""),
+      },
+    ],
+    out_for_delivery: [
+      {
+        side: "buyer",
+        template: "out_for_delivery_buyer",
+        uid: String(preData?.buyerId ?? ""),
+      },
+    ],
+    delivered: [
+      {
+        side: "buyer",
+        template: "delivered_buyer",
+        uid: String(preData?.buyerId ?? ""),
+      },
+      {
+        side: "seller",
+        template: "delivered_seller",
+        uid: String(preData?.sellerId ?? ""),
+      },
+    ],
+  };
+  const currentPreStatus = String(preData?.status ?? "placed");
+  if (
+    mapped &&
+    mailSides[mapped] &&
+    assertForwardTransition(currentPreStatus, mapped, STATUS_RANK) &&
+    !(mapped === "delivered" && preData?.deliveredAt)
+  ) {
+    let sellerCity: string | undefined;
+    if (mapped === "pickup_scheduled" && preData?.listingId) {
+      try {
+        const listingSnap = await db
+          .collection("listings")
+          .doc(String(preData.listingId))
+          .get();
+        const city = listingSnap.data()?.city;
+        if (typeof city === "string" && city) sellerCity = city;
+      } catch {
+        sellerCity = undefined;
+      }
+    }
+    const fees = preData?.fees as { sellerPayout?: number } | undefined;
+    const shippingVariables = {
+      itemTitle:
+        typeof preData?.listingTitle === "string" && preData.listingTitle
+          ? preData.listingTitle
+          : "your item",
+      itemPhotoUrl:
+        typeof preData?.listingPhotoUrl === "string"
+          ? preData.listingPhotoUrl
+          : undefined,
+      amount:
+        typeof preData?.amount === "number" ? preData.amount : undefined,
+      sellerPayout:
+        typeof fees?.sellerPayout === "number" ? fees.sellerPayout : undefined,
+      sellerCity,
+      courierName:
+        courierName ||
+        (typeof preData?.courierName === "string"
+          ? preData.courierName
+          : undefined),
+      awbCode:
+        awb ||
+        (typeof preData?.awbCode === "string" ? preData.awbCode : undefined),
+      pickupDate:
+        typeof preData?.pickupScheduledDate === "string"
+          ? preData.pickupScheduledDate
+          : undefined,
+      etd:
+        etd || (typeof preData?.etd === "string" ? preData.etd : undefined),
+      orderId: orderRef.id,
+    };
+    for (const side of mailSides[mapped]) {
+      if (!side.uid) continue;
+      const prepared = await prepareMailSafe(db, {
+        key: `${mapped}:${orderRef.id}:${side.side}`,
+        toUid: side.uid,
+        template: side.template,
+        orderId: orderRef.id,
+        variables: shippingVariables,
+      });
+      if (prepared) preparedMails.push(prepared);
+    }
+  }
 
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(orderRef);
@@ -1699,6 +1895,15 @@ export async function handleShiprocketWebhook(
           "Order cancelled",
           "The courier cancelled this shipment. Open the order for details, or write to contact@trega.in."
         );
+      }
+    }
+
+    // Queue the prepared shipping mail in the same transaction,
+    // only when the forward move landed. All reads are done, so
+    // these writes keep the reads-before-writes rule.
+    if (mapped && update.status === mapped) {
+      for (const prepared of preparedMails) {
+        queuePreparedMail(tx, prepared);
       }
     }
 

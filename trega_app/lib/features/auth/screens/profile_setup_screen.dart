@@ -11,8 +11,9 @@ import '../../home/screens/home_screen.dart';
 import 'phone_auth_screen.dart';
 
 /// First-run profile setup, shown right after OTP sign-in when the user is
-/// new (or never completed setup). Collects the display name and email used
-/// across the marketplace (order updates, seller contact via support).
+/// new (or never completed setup). Collects the display name and an
+/// optional email for transactional mail (order updates and receipts).
+/// Email can be skipped here and added or changed later in Settings.
 class ProfileSetupScreen extends ConsumerStatefulWidget {
   static const String routeName = '/auth/setup';
 
@@ -66,12 +67,15 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
 
   Future<void> _save() async {
     final name = _nameController.text.trim();
-    final email = _emailController.text.trim();
+    final email = _emailController.text.trim().toLowerCase();
     if (name.length < 2) {
       setState(() => _error = 'Please tell us your name.');
       return;
     }
-    if (!_emailPattern.hasMatch(email)) {
+    // Email is optional: empty skips it, a non-empty value must
+    // be a valid address or the save is blocked with the error
+    // rendered under the form.
+    if (email.isNotEmpty && !_emailPattern.hasMatch(email)) {
       setState(() => _error = 'Enter a valid email address.');
       return;
     }
@@ -93,7 +97,11 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
     try {
       await ref
           .read(firestoreServiceProvider)
-          .updateProfile(uid, name: name, email: email);
+          // Empty email is omitted (null), matching the nullable
+          // users/{uid}.email model; updateProfile only writes
+          // non-null fields.
+          .updateProfile(uid,
+              name: name, email: email.isEmpty ? null : email);
       if (!mounted) return;
       // Referral attribution runs after the profile save and
       // never blocks it: an invalid code renders its reason
@@ -193,8 +201,8 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Buyers and sellers will see your name. We use your email '
-                    'for order and bid updates.',
+                    'Buyers and sellers will see your name. Add your email '
+                    'for order updates and receipts, or skip it for now.',
                     style: Theme.of(context)
                         .textTheme
                         .bodyLarge
@@ -238,9 +246,13 @@ class _ProfileSetupScreenState extends ConsumerState<ProfileSetupScreen> {
                           TextField(
                             controller: _emailController,
                             keyboardType: TextInputType.emailAddress,
+                            autofillHints: const [AutofillHints.email],
+                            autocorrect: false,
                             decoration: const InputDecoration(
                               labelText: 'Email',
                               hintText: 'you@example.com',
+                              helperText:
+                                  'For order updates and receipts',
                             ),
                           ),
                           const SizedBox(height: 12),

@@ -36,6 +36,7 @@ import {
   SHIPROCKET_API_EMAIL,
   SHIPROCKET_API_PASSWORD,
   SHIPROCKET_WEBHOOK_KEY,
+  ZEPTOMAIL_TOKEN,
 } from "./config";
 import { clientIp, rateLimit } from "./rateLimit";
 import { requestAadhaarOtpHandler, verifyAadhaarOtpHandler } from "./kyc";
@@ -112,6 +113,7 @@ import {
   submitPayoutUpiHandler,
 } from "./referrals";
 import { checkUploadedImage } from "./storageCheck";
+import { onMailOutboxCreateHandler } from "./mailer";
 
 admin.initializeApp();
 setGlobalOptions({ region: "asia-south1", maxInstances: 10 });
@@ -380,6 +382,24 @@ export const onNotificationCreate = onDocumentCreated(
       event.params.notificationId,
       event.data?.data()
     );
+  }
+);
+
+/**
+ * New mail outbox doc, send the transactional email via ZeptoMail.
+ * Callers only queue the doc inside their own batch or transaction;
+ * this trigger claims it through the mailSent marker and sends, so
+ * redelivery never double-sends. The ZeptoMail secret is declared
+ * here only, queue-only functions never see it. Region comes from
+ * setGlobalOptions (asia-south1), same as the other triggers.
+ */
+export const onMailOutboxCreate = onDocumentCreated(
+  {
+    document: "mailOutbox/{mailId}",
+    secrets: [ZEPTOMAIL_TOKEN],
+  },
+  async (event) => {
+    await onMailOutboxCreateHandler(event.params.mailId);
   }
 );
 

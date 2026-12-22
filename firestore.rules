@@ -477,6 +477,24 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // ── mailOutbox/{id} ──────────────────────────────────────────
+    // Transactional mail queue (order updates and receipts from
+    // orders@trega.in). Written and drained only by Cloud Functions
+    // via the Admin SDK. No client, not even the recipient, may read
+    // or write it: queued mail carries recipient addresses and order
+    // details.
+    match /mailOutbox/{mailId} {
+      allow read, write: if false;
+    }
+
+    // ── mailSent/{dedupeKey} ─────────────────────────────────────
+    // Sent-mail dedupe records, one per transactional mail actually
+    // sent, so retries and racing triggers never mail the same order
+    // event twice. Functions-only, like mailOutbox.
+    match /mailSent/{dedupeKey} {
+      allow read, write: if false;
+    }
+
     // ── reviews/{reviewId} ───────────────────────────────────────
     // Written server-side only (no client writer exists in the app or
     // admin panel, the reviewListing callable moderates listings, it does

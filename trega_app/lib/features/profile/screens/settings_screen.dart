@@ -54,8 +54,12 @@ class SettingsScreen extends ConsumerWidget {
               TextField(
                 controller: emailController,
                 keyboardType: TextInputType.emailAddress,
+                autofillHints: const [AutofillHints.email],
+                autocorrect: false,
                 decoration: const InputDecoration(
                   labelText: 'Email',
+                  hintText: 'you@example.com',
+                  helperText: 'For order updates and receipts',
                 ),
               ),
               if (error != null) ...[
@@ -77,15 +81,21 @@ class SettingsScreen extends ConsumerWidget {
                   : () async {
                       final name =
                           nameController.text.trim();
-                      final email =
-                          emailController.text.trim();
+                      final email = emailController.text
+                          .trim()
+                          .toLowerCase();
                       if (name.length < 2) {
                         setDialogState(() =>
                             error = 'Enter your name.',);
                         return;
                       }
-                      if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
-                          .hasMatch(email)) {
+                      // Email is optional: empty clears it, a
+                      // non-empty value must be valid or the
+                      // save is blocked with the error rendered
+                      // in the dialog.
+                      if (email.isNotEmpty &&
+                          !RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+                              .hasMatch(email)) {
                         setDialogState(() =>
                             error =
                                 'Enter a valid email.',);
@@ -96,6 +106,10 @@ class SettingsScreen extends ConsumerWidget {
                         error = null;
                       });
                       try {
+                        // An empty email is written as '' so
+                        // clearing the field removes the saved
+                        // address; absent, null and '' all mean
+                        // no email (see FIRESTORE_MODEL.md).
                         await service.updateProfile(uid,
                             name: name, email: email,);
                         if (!ctx.mounted) return;

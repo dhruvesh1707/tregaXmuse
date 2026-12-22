@@ -2,6 +2,7 @@ import * as admin from "firebase-admin";
 import { HttpsError } from "firebase-functions/v2/https";
 import { assertDocId, assertText } from "./validate";
 import { queueNotification, NotificationType } from "./notify";
+import { queueMail } from "./mailer";
 import {
   AUTO_CONFIRM_MS,
   statusHistoryUpdate,
@@ -472,6 +473,25 @@ export async function markSettlementPaidHandler(
     title: "Payout sent",
     body: `Your payout of ${formatINR(sellerPayoutOf(order))} for “${orderTitle(order)}” was sent to your UPI. Reference: ${reference}.`,
   });
+  // Payout sent mail, same batch as the paid flip. queueMail
+  // never throws and skips when the seller has no email on file.
+  await queueMail(db, batch, {
+    key: `payout_sent:${orderId}:seller`,
+    toUid: order.sellerId as string,
+    template: "payout_sent",
+    orderId,
+    variables: {
+      itemTitle: orderTitle(order),
+      itemPhotoUrl:
+        typeof order.listingPhotoUrl === "string"
+          ? order.listingPhotoUrl
+          : undefined,
+      amount: typeof order.amount === "number" ? order.amount : undefined,
+      sellerPayout: sellerPayoutOf(order),
+      settlementReference: reference,
+      orderId,
+    },
+  });
   await batch.commit();
   return { paid: true as const };
 }
@@ -660,6 +680,25 @@ export async function releaseSettlementsHandler(): Promise<{
         body: `Your payout of ${formatINR(sellerPayoutOf(o))} for “${title}” is ready. The Trega team will send it to your UPI.`,
       });
       writes++;
+      // Payout scheduled mail, same batch as the eligible flip.
+      // queueMail never throws and skips when no email is on file.
+      const payoutMailQueued = await queueMail(db, batch, {
+        key: `payout_scheduled:${doc.id}:seller`,
+        toUid: sellerId,
+        template: "payout_scheduled",
+        orderId: doc.id,
+        variables: {
+          itemTitle: title,
+          itemPhotoUrl:
+            typeof o.listingPhotoUrl === "string"
+              ? o.listingPhotoUrl
+              : undefined,
+          amount: typeof o.amount === "number" ? o.amount : undefined,
+          sellerPayout: sellerPayoutOf(o),
+          orderId: doc.id,
+        },
+      });
+      if (payoutMailQueued) writes++;
       released++;
       releasedPayoutTotal += sellerPayoutOf(o);
     }

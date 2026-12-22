@@ -4,6 +4,7 @@ import { HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 import { assertDocId, assertPhone } from "./validate";
 import { queueNotification, NotificationType } from "./notify";
+import { queueMail } from "./mailer";
 import {
   initialStatusHistory,
   statusHistoryUpdate,
@@ -806,6 +807,59 @@ async function applyPaymentSuccess(
     data: { orderId: orderRef.id, listingId: order.listingId as string },
     title: "Your item sold",
     body: `Payment of ${inr(amount)} received for “${title}”. Keep it packed, pickup will be scheduled.`,
+  });
+  // Order confirmation mail to both sides, queued in the same
+  // batch as the SUCCESS flip. The SUCCESS guard above means a
+  // webhook and verifyPayment race queues at most one set, and
+  // the deterministic mail keys collapse any repeat. The late
+  // payment branch above queues nothing. queueMail never throws.
+  const fees = order.fees as { sellerPayout?: number } | undefined;
+  const deliveryAddress = order.deliveryAddress as
+    | Record<string, unknown>
+    | undefined;
+  let sellerCity: string | undefined;
+  try {
+    const listingSnap = await db
+      .collection("listings")
+      .doc(order.listingId as string)
+      .get();
+    const city = listingSnap.data()?.city;
+    if (typeof city === "string" && city) sellerCity = city;
+  } catch {
+    sellerCity = undefined;
+  }
+  const mailVariables = {
+    itemTitle: title,
+    itemPhotoUrl:
+      typeof order.listingPhotoUrl === "string"
+        ? order.listingPhotoUrl
+        : undefined,
+    amount,
+    buyerTotal: total,
+    sellerPayout:
+      typeof fees?.sellerPayout === "number" ? fees.sellerPayout : undefined,
+    cfOrderRef:
+      typeof order.cfOrderRef === "string" ? order.cfOrderRef : undefined,
+    sellerCity,
+    buyerCity:
+      typeof deliveryAddress?.city === "string"
+        ? (deliveryAddress.city as string)
+        : undefined,
+    orderId: orderRef.id,
+  };
+  await queueMail(db, batch, {
+    key: `order_confirmed:${orderRef.id}:buyer`,
+    toUid: order.buyerId as string,
+    template: "order_confirmed_buyer",
+    orderId: orderRef.id,
+    variables: mailVariables,
+  });
+  await queueMail(db, batch, {
+    key: `order_confirmed:${orderRef.id}:seller`,
+    toUid: order.sellerId as string,
+    template: "order_confirmed_seller",
+    orderId: orderRef.id,
+    variables: mailVariables,
   });
   await batch.commit();
 }
